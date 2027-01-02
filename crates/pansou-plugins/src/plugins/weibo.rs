@@ -279,9 +279,6 @@ impl AsyncPlugin for Weibo {
     fn name(&self) -> &str {
         MANAGEMENT.name
     }
-    fn cache_version(&self) -> &str {
-        "2"
-    }
     fn cache_scope(&self) -> Option<&[u8; 16]> {
         Some(&self.scope)
     }
@@ -345,17 +342,10 @@ struct Login {
 impl QrLogin for Login {
     const SPEC: Spec = Spec {
         name: "weibo",
-        default_salt: "pansou_weibo_secret_2025",
+        salt: "pansou_weibo_secret_2025",
         display: "uid",
         days: 30,
         invalid_credentials: "请填写微博 Cookie 和有效的数字 UID",
-        from_env: || {
-            Credentials::from_env(
-                "WEIBO_COOKIE",
-                Some("WEIBO_MOBILE_COOKIE"),
-                Some("WEIBO_UIDS"),
-            )
-        },
         build: |credentials, scope| {
             let mobile = credentials
                 .mobile_cookie

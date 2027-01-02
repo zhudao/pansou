@@ -1,6 +1,6 @@
 use super::*;
 use async_trait::async_trait;
-use pansou_core::{Link, Record, cache_key};
+use pansou_core::{Link, Record};
 use pansou_plugins::{Aipan, HtmlPlugin, PluginError};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::time::{advance, sleep};
@@ -95,6 +95,15 @@ fn query() -> SearchRequest {
         src: "plugin".into(),
         ..Default::default()
     }
+}
+fn selecting(names: &[&str]) -> SearchRequest {
+    SearchRequest {
+        plugins: names.iter().map(|name| (*name).into()).collect(),
+        ..query()
+    }
+}
+fn plugin_key(name: &str) -> String {
+    PluginKeys::new("movie", &Default::default()).key(name)
 }
 fn config() -> Config {
     Config {
@@ -371,11 +380,64 @@ fn deadlines() {
     assert_eq!(batch_budget(5, 2, s(4), s(1), s(2)), s(1));
 }
 #[test]
-fn typed_keys() -> Result<()> {
-    let key = |data| cache_key("plugin", "Movie", &["a".into()], &data);
+fn keys_follow_each_plugins_upstream_query() -> Result<()> {
+    use pansou_core::Ext;
+    use serde_json::json;
+
+    let metadata = serde_json::from_str(
+        r#"{"referer":"https://web.example","page":2,"request_id":"abc","timestamp":42,
+            "refresh":true,"_ctx":{},"_depth":1,"_main_cache_key":"other"}"#,
+    )?;
+    let title = serde_json::from_str(r#"{"title_en":"Alien"}"#)?;
+    let padded = serde_json::from_str(r#"{"title_en":"  Alien  ","referer":"other"}"#)?;
+    let other_title = serde_json::from_str(r#"{"title_en":"Aliens"}"#)?;
+    let empty = Ext::new();
+    for name in ["ikantv", "nyaa", "thepiratebay"] {
+        let key = |ext: &Ext| PluginKeys::new("异形", ext).key(name);
+        let base = key(&empty);
+        assert_eq!(key(&metadata), base);
+        for value in [
+            json!(null),
+            json!(1),
+            json!(""),
+            json!("  "),
+            json!(["Alien"]),
+        ] {
+            let mut invalid = Ext::new();
+            invalid.insert("title_en".into(), value);
+            assert_eq!(key(&invalid), base);
+        }
+        assert_ne!(key(&serde_json::from_str(r#"{"title_en":"1"}"#)?), base);
+        assert_ne!(key(&title), base);
+        assert_ne!(key(&title), key(&other_title));
+        assert_eq!(key(&padded), key(&title));
+        let direct = PluginKeys::new("  ALIEN ", &empty).key(name);
+        if name == "ikantv" {
+            assert_ne!(key(&title), direct);
+            assert_ne!(key(&title), PluginKeys::new("别名", &title).key(name));
+        } else {
+            assert_eq!(key(&title), direct);
+            assert_eq!(key(&title), PluginKeys::new("别名", &title).key(name));
+        }
+    }
+    for name in ["melost", "qqpd"] {
+        let key = |ext| PluginKeys::new("异形", ext).key(name);
+        assert_eq!(key(&title), key(&empty));
+        assert_eq!(key(&metadata), key(&empty));
+    }
     assert_ne!(
-        key(serde_json::from_str(r#"{"x":1}"#)?)?,
-        key(serde_json::from_str(r#"{"x":"1"}"#)?)?
+        PluginKeys::new("a:b", &empty).key("c"),
+        PluginKeys::new("a", &empty).key("b:c")
+    );
+    Ok(())
+}
+
+#[test]
+fn telegram_keys_match_persisted_v2_channel_sets() -> Result<()> {
+    let channels = ["second".into(), "first".into(), "second".into()];
+    assert_eq!(
+        tg_cache_key("  MOVIE ", &channels)?,
+        "675925ccb8986fee36e768a8183aedd016576a916ee62ff8f894c246f855daf6"
     );
     Ok(())
 }
@@ -390,9 +452,11 @@ async fn coalesces_and_survives_first_disconnect() -> Result<()> {
         vec![plugin.clone()],
     )?;
     let mut calls = Vec::new();
-    for _ in 0..50 {
+    for id in 0..50 {
         let service = service.clone();
-        calls.push(tokio::spawn(async move { service.search(query()).await }));
+        let mut request = query();
+        request.ext.insert("request_id".into(), id.into());
+        calls.push(tokio::spawn(async move { service.search(request).await }));
     }
     for _ in 0..100 {
         tokio::task::yield_now().await;
@@ -400,12 +464,7 @@ async fn coalesces_and_survives_first_disconnect() -> Result<()> {
     assert_eq!(
         service
             .active
-            .get(&cache_key(
-                "plugin",
-                "movie",
-                &["script".into()],
-                &Default::default()
-            )?)
+            .get(&plugin_key("script"))
             .lock()
             .await
             .as_ref()
@@ -435,7 +494,7 @@ async fn shared_progress_is_visible_at_each_deadline_and_notifies_only_at_comple
     while plugin.0.load(Ordering::Relaxed) == 0 {
         tokio::task::yield_now().await;
     }
-    let key = cache_key("plugin", "movie", &["script".into()], &Default::default())?;
+    let key = plugin_key("script");
     let mut observer = service
         .active
         .get(&key)
@@ -616,7 +675,7 @@ async fn closed_tg_preserves_cache_and_plugin_results() -> Result<()> {
         ..config()
     };
     let service = Service::with_plugins(config.clone(), vec![])?;
-    let key = |kw| cache_key("tg", kw, &config.channels, &Default::default());
+    let key = |kw| tg_cache_key(kw, &config.channels);
     let cached = Arc::new(Snapshot {
         generation: 7,
         revision: 3,
@@ -666,25 +725,17 @@ async fn closed_tg_preserves_cache_and_plugin_results() -> Result<()> {
     assert!(service.store.get(&key("movie")?).await?.is_none());
     assert_eq!(service.store.get(&key("saved")?).await?, Some(cached));
     service.tg_gate.record(Instant::now(), Probe::Response(404));
-    let resumed = service
-        .subscribe(
-            "tg",
-            config
-                .channels
-                .iter()
-                .map(|name| (name.as_str(), "1", None)),
+    let mut resumed = service
+        .subscribe_tg(
+            &config.channels,
             &request("movie", false),
-            (Instant::now(), false),
-            SearchCache::Shared,
+            &SearchAdmission::new(false),
             || vec![plugin.clone()],
         )
-        .await?;
-    assert_eq!(
-        Service::read_subscription(resumed, true)
-            .await
-            .map(|p| p.state),
-        Some("succeeded")
-    );
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("TG did not resume"))?;
+    resumed.wait().await;
+    assert_eq!(resumed.progress().state, "succeeded");
     assert_eq!(plugin.0.load(Ordering::SeqCst), 3);
     let liveness = service.liveness();
     assert_eq!(liveness.channel_total, 1);
@@ -693,15 +744,12 @@ async fn closed_tg_preserves_cache_and_plugin_results() -> Result<()> {
 }
 
 #[tokio::test]
-async fn changed_rule_skips_old_disk_snapshot_and_rollback_reuses_it() -> Result<()> {
+async fn changing_rules_reuses_the_same_plugin_snapshot_until_refresh() -> Result<()> {
     struct Version(&'static str);
     #[async_trait]
     impl AsyncPlugin for Version {
         fn name(&self) -> &str {
             "fixture"
-        }
-        fn cache_version(&self) -> &str {
-            self.0
         }
         async fn search(&self, ctx: &SearchContext, keyword: &str) -> Result<(), PluginError> {
             ctx.publish(vec![Record {
@@ -722,15 +770,16 @@ async fn changed_rule_skips_old_disk_snapshot_and_rollback_reuses_it() -> Result
         cache: Some(dir.path().into()),
         ..config()
     };
-    for (version, state) in [
-        ("first", "succeeded"),
-        ("second", "succeeded"),
-        ("first", "cached"),
+    for (version, refresh, state, expected) in [
+        ("first", false, "succeeded", "first"),
+        ("second", false, "cached", "first"),
+        ("second", true, "succeeded", "second"),
+        ("first", false, "cached", "second"),
     ] {
         let service = Service::with_plugins(config.clone(), vec![Arc::new(Version(version))])?;
-        let result = service.search(query()).await?;
+        let result = service.search(SearchRequest { refresh, ..query() }).await?;
         assert_eq!(result.sources["plugin"].state, state);
-        assert_eq!(result.merged_by_type["quark"][0].url, version);
+        assert_eq!(result.merged_by_type["quark"][0].url, expected);
         service.shutdown().await?;
     }
     Ok(())
@@ -779,20 +828,22 @@ async fn reload_is_atomic_and_retains_inflight_and_native_sources() -> Result<()
     assert_eq!(service.reload_rules(dir.path()).await?, 2);
     let after = snapshot();
     for i in 0..2 {
-        assert_ne!(before[i].cache_version(), after[i].cache_version());
+        assert!(!Arc::ptr_eq(&before[i], &after[i]));
     }
     assert!(Arc::ptr_eq(&before[2], &after[2]));
     std::fs::write(first, duoduo)?;
     std::fs::write(second, kkv)?;
-    service.reload_rules(dir.path()).await?;
-    for (a, b) in before.iter().zip(snapshot()) {
-        assert_eq!(a.cache_version(), b.cache_version());
+    assert_eq!(service.reload_rules(dir.path()).await?, 2);
+    let restored = snapshot();
+    for i in 0..2 {
+        assert!(!Arc::ptr_eq(&after[i], &restored[i]));
     }
+    assert!(Arc::ptr_eq(&before[2], &restored[2]));
     service.shutdown().await
 }
 
 #[tokio::test(start_paused = true)]
-async fn session_switch_isolates_cached_and_inflight_searches() -> Result<()> {
+async fn session_switch_replaces_the_same_slot_and_rejects_late_writes() -> Result<()> {
     struct Session {
         scope: [u8; 16],
         url: &'static str,
@@ -851,11 +902,9 @@ async fn session_switch_isolates_cached_and_inflight_searches() -> Result<()> {
         assert_eq!(result.merged_by_type["quark"][0].url, url);
     };
     assert_result(service.search(query()).await?, "old", "succeeded");
-    let view = service.prepare_search(query()).await?;
-    let old_view_key = view
-        .cache_key()
-        .ok_or_else(|| anyhow::anyhow!("old session has no cached view"))?;
-    assert_result(view.render(), "old", "cached");
+    let cached = service.search(query()).await?;
+    let old_generation = cached.sources["plugin"].generation;
+    assert_result(cached, "old", "cached");
 
     let original = service.clone();
     let pending = tokio::spawn(async move {
@@ -879,23 +928,41 @@ async fn session_switch_isolates_cached_and_inflight_searches() -> Result<()> {
     assert_result(service.search(query()).await?, "new", "succeeded");
     old.finish_refresh.notify_one();
     assert_result(pending.await??, "old", "succeeded");
-    let view = service.prepare_search(query()).await?;
-    assert!(view.cache_key().is_some_and(|key| key != old_view_key));
-    assert_result(view.render(), "new", "cached");
+    let cached = service.search(query()).await?;
+    assert_ne!(cached.sources["plugin"].generation, old_generation);
+    assert_result(cached, "new", "cached");
+    let key = plugin_key("account");
+    assert!(
+        service
+            .store
+            .get_l1_for(&key, Some(old.scope))
+            .await
+            .is_none()
+    );
+    assert!(
+        service
+            .store
+            .get_l1_for(&key, Some(next.scope))
+            .await
+            .is_some()
+    );
+    assert_eq!(next.calls.load(Ordering::Relaxed), 1);
     service.shutdown().await?;
 
-    let restarted = Service::with_plugins(config, vec![next.clone()])?;
-    assert_result(restarted.search(query()).await?, "new", "cached");
-    assert_eq!(next.calls.load(Ordering::Relaxed), 1);
+    let restarted = Service::with_plugins(config, vec![session(2, "new")])?;
+    assert_eq!(restarted.resources()["cache"]["redb_logical_bytes"], 0);
+    assert_result(restarted.search(query()).await?, "new", "succeeded");
     restarted.shutdown().await
 }
 
 struct ScriptedSource {
     name: &'static str,
+    scope: Option<[u8; 16]>,
     calls: AtomicUsize,
     fail_first: bool,
     independent: bool,
     empty: bool,
+    pause: bool,
     resume: tokio::sync::Notify,
 }
 
@@ -903,10 +970,12 @@ impl ScriptedSource {
     fn new(name: &'static str) -> Self {
         Self {
             name,
+            scope: None,
             calls: AtomicUsize::new(0),
             fail_first: false,
             independent: false,
             empty: false,
+            pause: false,
             resume: tokio::sync::Notify::new(),
         }
     }
@@ -914,6 +983,9 @@ impl ScriptedSource {
 
 #[async_trait]
 impl AsyncPlugin for ScriptedSource {
+    fn cache_scope(&self) -> Option<&[u8; 16]> {
+        self.scope.as_ref()
+    }
     fn independent_details(&self) -> bool {
         self.independent
     }
@@ -925,7 +997,7 @@ impl AsyncPlugin for ScriptedSource {
         if self.empty {
             return Ok(());
         }
-        if self.fail_first && call > 0 {
+        if self.pause || (self.fail_first && call > 0) {
             self.resume.notified().await;
         }
         ctx.publish(vec![Record {
@@ -944,6 +1016,215 @@ impl AsyncPlugin for ScriptedSource {
         }
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn quarkres_and_its_old_name_share_one_search_and_cache_entry() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let catalog = Arc::new(ScriptedSource::new("quarkres"));
+    let other = Arc::new(ScriptedSource::new("other"));
+    let service = Service::with_plugins(
+        Config {
+            cache: Some(dir.path().into()),
+            ..config()
+        },
+        vec![catalog.clone(), other.clone()],
+    )?;
+    let first = service.search(selecting(&["IMJIAOZI"])).await?;
+    assert_eq!(first.merged_by_type["quark"][0].source, "plugin:quarkres");
+    let both = service.search(selecting(&["quarkres", "imjiaozi"])).await?;
+    assert_eq!(both.total, 1);
+    assert_eq!(both.sources["plugin"].state, "cached");
+    assert_eq!(catalog.calls.load(Ordering::SeqCst), 1);
+
+    let mut refresh = selecting(&["quarkres"]);
+    refresh.refresh = true;
+    service.search(refresh).await?;
+    let old_name = service.search(selecting(&["imjiaozi"])).await?;
+    assert_eq!(old_name.sources["plugin"].state, "cached");
+    assert_eq!(old_name.merged_by_type["quark"][0].url, "quarkres-1");
+    assert_eq!(catalog.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(other.calls.load(Ordering::SeqCst), 0);
+    service.shutdown().await
+}
+
+#[tokio::test]
+async fn overlapping_searches_share_work_and_release_fast_plugins_independently() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let paused = |name| {
+        Arc::new(ScriptedSource {
+            pause: true,
+            ..ScriptedSource::new(name)
+        })
+    };
+    let a = paused("a");
+    let b = paused("b");
+    let c = Arc::new(ScriptedSource::new("c"));
+    let service = Service::with_plugins(
+        Config {
+            cache: Some(dir.path().into()),
+            concurrency: 3,
+            ..config()
+        },
+        vec![a.clone(), b.clone(), c.clone()],
+    )?;
+    let spawn = |req| {
+        let service = service.clone();
+        tokio::spawn(async move { service.search(req).await })
+    };
+    let first = spawn(selecting(&["a", "b"]));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while b.calls.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        let second = spawn(selecting(&["C", "b", "b"]));
+        let single = spawn(selecting(&["b"]));
+        let slot = service.active.get(&plugin_key("b"));
+        while slot.lock().await.as_ref().map(|f| f.tx.receiver_count()) != Some(3) {
+            tokio::task::yield_now().await;
+        }
+        b.resume.notify_one();
+        assert_eq!(second.await??.total, 2);
+        assert_eq!(single.await??.total, 1);
+        assert!(!first.is_finished());
+        let cached = service.search(selecting(&["b"])).await?;
+        assert_eq!(cached.sources["plugin"].state, "cached");
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    a.resume.notify_one();
+    assert_eq!(first.await??.total, 2);
+    assert_eq!(service.search(query()).await?.total, 3);
+    for source in [a, b, c] {
+        assert_eq!(source.calls.load(Ordering::SeqCst), 1);
+    }
+    service.shutdown().await
+}
+
+#[tokio::test]
+async fn title_en_only_requeries_plugins_with_changed_upstream_terms() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let sources = ["melost", "ikantv", "nyaa", "thepiratebay"]
+        .map(|name| Arc::new(ScriptedSource::new(name)));
+    let calls = || sources.each_ref().map(|p| p.calls.load(Ordering::SeqCst));
+    let plugins = || sources.iter().map(|p| p.clone() as Source).collect();
+    let config = Config {
+        cache: Some(dir.path().into()),
+        ..config()
+    };
+    let service = Service::with_plugins(config.clone(), plugins())?;
+    assert_eq!(service.search(query()).await?.total, 4);
+    assert_eq!(calls(), [1, 1, 1, 1]);
+    let translated = |english: &str| {
+        let mut req = query();
+        req.ext.insert("title_en".into(), english.into());
+        req
+    };
+    assert_eq!(service.search(translated("Alien")).await?.total, 4);
+    assert_eq!(calls(), [1, 2, 2, 2]);
+    let mut metadata = translated("  Alien  ");
+    metadata.ext.insert("page".into(), 2.into());
+    metadata.ext.insert("request_id".into(), "ignored".into());
+    assert_eq!(
+        service.search(metadata).await?.sources["plugin"].state,
+        "cached"
+    );
+    service.shutdown().await?;
+
+    let service = Service::with_plugins(config, plugins())?;
+    let direct = SearchRequest {
+        kw: " ALIEN ".into(),
+        ..selecting(&["thepiratebay", "NYAA"])
+    };
+    assert_eq!(
+        service.search(direct).await?.sources["plugin"].state,
+        "cached"
+    );
+    assert_eq!(service.search(translated("Alien")).await?.total, 4);
+    assert_eq!(calls(), [1, 2, 2, 2]);
+    let alias = SearchRequest {
+        kw: "alias".into(),
+        ..translated("Alien")
+    };
+    service.search(alias).await?;
+    assert_eq!(calls(), [2, 3, 2, 2]);
+    service.shutdown().await
+}
+
+#[tokio::test(start_paused = true)]
+async fn combined_search_includes_account_updates_during_other_plugin_waits() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let service = Service::with_plugins(
+        Config {
+            cache: Some(dir.path().into()),
+            concurrency: 3,
+            ..config()
+        },
+        vec![
+            Arc::new(ScriptedSource::new("fast")),
+            Arc::new(Script(AtomicUsize::new(0))),
+        ],
+    )?;
+    service.search(selecting(&["fast"])).await?;
+    let account = Arc::new(ScriptedSource {
+        scope: Some([1; 16]),
+        ..ScriptedSource::new("account")
+    });
+    let combined = service
+        .prepare_search_with_session(query(), Some(account))
+        .await?
+        .render();
+    assert_eq!(combined.sources["account"].state, "succeeded");
+    assert_eq!(combined.pending_sources, 1);
+    assert_eq!(combined.total, 3);
+    service.shutdown().await
+}
+
+#[tokio::test]
+async fn mixed_search_restores_only_public_plugins_when_capacity_is_exhausted() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = Config {
+        cache: Some(dir.path().into()),
+        search_admission_wait: Duration::ZERO,
+        ..config()
+    };
+    let public = Arc::new(ScriptedSource::new("public"));
+    let account = Arc::new(ScriptedSource {
+        scope: Some([1; 16]),
+        ..ScriptedSource::new("account")
+    });
+    let service = Service::with_plugins(config.clone(), vec![public.clone()])?;
+    let first = service
+        .prepare_search_with_session(query(), Some(account.clone()))
+        .await?
+        .render();
+    assert_eq!(first.total, 2);
+    service.shutdown().await?;
+
+    let service = Service::with_plugins(config, vec![public.clone()])?;
+    let busy = service
+        .owners
+        .try_acquire_many(service.config.budget.max_batches as u32)?;
+    let mut web_query = query();
+    web_query.ext = serde_json::from_str(r#"{"referer":"web","request_id":2,"title_en":"Other"}"#)?;
+    let restored = service
+        .prepare_search_with_session(web_query, Some(account.clone()))
+        .await?
+        .render();
+    assert_eq!(restored.sources["plugin"].state, "cached");
+    assert_eq!(restored.sources["account"].state, "overloaded");
+    assert_eq!(restored.total, 1);
+    assert_eq!(restored.merged_by_type["quark"][0].source, "plugin:public");
+    let shared = service.search(query()).await?;
+    assert_eq!(shared.total, 1);
+    assert_eq!(
+        shared.sources["plugin"].generation,
+        first.sources["plugin"].generation
+    );
+    assert_eq!(public.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(account.calls.load(Ordering::SeqCst), 1);
+    drop(busy);
+    service.shutdown().await
 }
 
 #[tokio::test]
@@ -994,18 +1275,19 @@ async fn partial_cache_discards_whole_failed_pages_before_picking_winners() -> R
         service.search(query()).await?.sources["plugin"].state,
         "partial"
     );
-    let key = cache_key(
-        "plugin",
-        "movie",
-        &["valid".into(), "failed".into()],
-        &Default::default(),
-    )?;
+    let failed = service
+        .store
+        .get(&plugin_key("failed"))
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("missing failed plugin marker"))?;
+    assert_eq!(failed.missing, ["failed"]);
+    assert!(failed.records.is_empty());
     let cached = service
         .store
-        .get(&key)
+        .get(&plugin_key("valid"))
         .await?
         .ok_or_else(|| anyhow::anyhow!("missing verified pages"))?;
-    assert_eq!(cached.missing, ["failed"]);
+    assert!(cached.missing.is_empty());
     assert_eq!(cached.records.len(), 6);
     for (index, row) in cached.records.iter().enumerate() {
         assert_eq!(
@@ -1030,23 +1312,25 @@ async fn partial_snapshot_is_stable_across_restart_and_concurrent_reads_until_re
         ..ScriptedSource::new("b")
     });
     let plugins: Vec<Source> = vec![a.clone(), b.clone()];
-    let key = cache_key(
-        "plugin",
-        "movie",
-        &["a".into(), "b".into()],
-        &Default::default(),
-    )?;
     let service = Service::with_plugins(config.clone(), plugins.clone())?;
     let first = service.search(query()).await?;
     assert_eq!(first.sources["plugin"].state, "partial");
     let partial = service
         .store
-        .get(&key)
+        .get(&plugin_key("a"))
         .await?
         .ok_or_else(|| anyhow::anyhow!("missing partial"))?;
-    assert_eq!(partial.missing, ["b"]);
+    let failed = service
+        .store
+        .get(&plugin_key("b"))
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("missing failed plugin marker"))?;
+    assert_eq!(failed.missing, ["b"]);
+    assert!(failed.records.is_empty());
+    assert_eq!(failed.generation, partial.generation);
+    assert!(partial.missing.is_empty());
     assert_eq!(first.total, 1);
-    assert_eq!(first.snapshot_revision, partial.revision);
+    assert_eq!(first.snapshot_revision, partial.revision + failed.revision);
     assert_eq!(partial.records.len(), 1);
     assert_eq!(partial.records[0].unique_id, "a-item");
     let searched_at = &partial.records[0].datetime;
@@ -1055,6 +1339,7 @@ async fn partial_snapshot_is_stable_across_restart_and_concurrent_reads_until_re
     service.shutdown().await?;
     let service = Service::with_plugins(config, plugins)?;
     let restored = service.search(query()).await?;
+    assert_eq!(restored.sources["plugin"].generation, partial.generation);
     assert_eq!(restored.total, 1);
     assert_eq!(restored.sources["plugin"].state, "partial");
     assert_eq!(&restored.merged_by_type["quark"][0].datetime, searched_at);
@@ -1082,7 +1367,12 @@ async fn partial_snapshot_is_stable_across_restart_and_concurrent_reads_until_re
         .await?;
     assert_eq!(refreshed.total, 2);
     assert!(refreshed.sources["plugin"].generation > partial.generation);
-    assert_eq!(service.search(query()).await?.total, 2);
+    let cached = service.search(query()).await?;
+    assert_eq!(cached.total, 2);
+    assert_eq!(
+        cached.sources["plugin"].generation,
+        refreshed.sources["plugin"].generation
+    );
     assert_eq!(a.calls.load(Ordering::SeqCst), 2);
     assert_eq!(b.calls.load(Ordering::SeqCst), 2);
     service.shutdown().await
@@ -1095,19 +1385,124 @@ async fn empty_plugin_success_is_not_negative_cached() -> Result<()> {
         empty: true,
         ..ScriptedSource::new("empty")
     });
+    let second = Arc::new(ScriptedSource {
+        empty: true,
+        ..ScriptedSource::new("other")
+    });
     let service = Service::with_plugins(
         Config {
             cache: Some(dir.path().into()),
             ..config()
         },
-        vec![source.clone()],
+        vec![source.clone(), second.clone()],
     )?;
-    for _ in 0..2 {
-        let response = service.search(query()).await?;
+    for request in [selecting(&["empty"]), query(), query()] {
+        let response = service.search(request).await?;
         assert_eq!(response.total, 0);
         assert_eq!(response.sources["plugin"].state, "succeeded");
+        for name in ["empty", "other"] {
+            assert!(service.store.get(&plugin_key(name)).await?.is_none());
+        }
     }
-    assert_eq!(source.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(source.calls.load(Ordering::SeqCst), 3);
+    assert_eq!(second.calls.load(Ordering::SeqCst), 2);
+    service.shutdown().await
+}
+
+#[tokio::test(start_paused = true)]
+async fn polling_keeps_finished_empty_plugins_until_the_slow_source_completes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let empty = Arc::new(ScriptedSource {
+        empty: true,
+        ..ScriptedSource::new("empty")
+    });
+    let service = Service::with_plugins(
+        Config {
+            cache: Some(dir.path().into()),
+            plugin_batch: Duration::from_secs(10),
+            concurrency: 2,
+            ..config()
+        },
+        vec![empty.clone(), Arc::new(Script(AtomicUsize::new(0)))],
+    )?;
+    let first = service.search(query()).await?;
+    assert_eq!((first.total, first.pending_sources), (1, 1));
+    let completed = service.search(query()).await?;
+    assert_eq!((completed.total, completed.pending_sources), (2, 0));
+    assert_eq!(
+        first.sources["plugin"].generation,
+        completed.sources["plugin"].generation
+    );
+    let hit = service.search(query()).await?;
+    assert_eq!(hit.sources["plugin"].state, "cached");
+    assert_eq!(empty.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(service.search(selecting(&["empty"])).await?.total, 0);
+    assert_eq!(empty.calls.load(Ordering::SeqCst), 2);
+    service.shutdown().await
+}
+
+#[tokio::test]
+async fn exceeding_the_budget_discards_an_unverified_page() -> Result<()> {
+    struct Oversized;
+    #[async_trait]
+    impl AsyncPlugin for Oversized {
+        fn name(&self) -> &str {
+            "oversized"
+        }
+        async fn search(&self, ctx: &SearchContext, keyword: &str) -> Result<(), PluginError> {
+            ScriptedSource::new("oversized")
+                .search(ctx, keyword)
+                .await?;
+            ctx.reserve_bytes(usize::MAX)
+        }
+    }
+    let dir = tempfile::tempdir()?;
+    let service = Service::with_plugins(
+        Config {
+            cache: Some(dir.path().into()),
+            ..config()
+        },
+        vec![Arc::new(ScriptedSource::new("valid")), Arc::new(Oversized)],
+    )?;
+    service.search(selecting(&["valid"])).await?;
+    let result = service.search(query()).await?;
+    assert_eq!(result.total, 1);
+    assert_eq!(result.merged_by_type["quark"][0].url, "valid-0");
+    assert_eq!(result.sources["plugin"].state, "partial");
+    assert!(service.store.get(&plugin_key("oversized")).await?.is_none());
+    service.shutdown().await
+}
+
+#[tokio::test]
+async fn merging_individually_warmed_plugins_respects_the_batch_limit() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut settings = Config {
+        cache: Some(dir.path().into()),
+        ..config()
+    };
+    settings.budget.batch_bytes = 2048;
+    let a = Arc::new(ScriptedSource::new("a"));
+    let b = Arc::new(ScriptedSource::new("b"));
+    let plugins: Vec<Source> = vec![b.clone(), a.clone()];
+    let request = |names: &[&str]| SearchRequest {
+        kw: "x".repeat(1024),
+        ..selecting(names)
+    };
+    let service = Service::with_plugins(settings.clone(), plugins.clone())?;
+    for name in ["a", "b"] {
+        assert_eq!(service.search(request(&[name])).await?.total, 1);
+    }
+    service.shutdown().await?;
+    let service = Service::with_plugins(settings, plugins)?;
+    for names in [["a", "b"], ["b", "a"]] {
+        let result = service.search(request(&names)).await?;
+        assert_eq!(result.sources["plugin"].state, "partial");
+        assert_eq!(result.total, 1);
+        assert_eq!(result.merged_by_type["quark"][0].source, "plugin:b");
+    }
+    assert_eq!(service.search(request(&["a"])).await?.total, 1);
+    assert_eq!(a.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(b.calls.load(Ordering::SeqCst), 1);
     service.shutdown().await
 }
 
@@ -1221,7 +1616,7 @@ async fn saturated_owner_pool_preserves_the_other_branch() -> Result<()> {
         },
         vec![Arc::new(ScriptedSource::new("p"))],
     )?;
-    let key = cache_key("tg", "movie", &["news".into()], &Default::default())?;
+    let key = tg_cache_key("movie", &["news".into()])?;
     let saved = Snapshot {
         expires_at: Store::expiry(Duration::from_secs(60)),
         generation: service.store.next_generation(),
@@ -1254,6 +1649,83 @@ async fn saturated_owner_pool_preserves_the_other_branch() -> Result<()> {
     assert_eq!(response.sources["plugin"].state, "overloaded");
     assert_eq!(response.total, 1);
     drop(permits);
+    service.shutdown().await
+}
+
+#[tokio::test(start_paused = true)]
+async fn last_slot_can_serve_both_branches_of_one_cold_search() -> Result<()> {
+    // Let Telegram connect but keep it busy past the first response.
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mut settings = Config {
+        channels: vec!["news".into()],
+        search_admission_wait: Duration::ZERO,
+        tg_timeout: Duration::from_secs(10),
+        tg_backfill: true,
+        ..config()
+    };
+    settings.budget.max_batches = 1;
+    let service = Service::with_plugins_and_proxy(
+        settings,
+        vec![Arc::new(ScriptedSource::new("public"))],
+        ProxyConfig::new(format!("http://{}", proxy.local_addr()?), String::new()),
+    )?;
+    let account = Arc::new(ScriptedSource {
+        scope: Some([2; 16]),
+        ..ScriptedSource::new("account")
+    });
+    let result = service
+        .prepare_search_with_session(
+            SearchRequest {
+                src: "all".into(),
+                ..query()
+            },
+            Some(account),
+        )
+        .await?
+        .render();
+    assert_eq!(result.sources["tg"].state, "running");
+    assert_eq!(result.sources["plugin"].state, "succeeded");
+    assert_eq!(result.sources["account"].state, "succeeded");
+    assert_eq!(result.total, 2);
+    assert_eq!(service.resources()["active_batches"], 1);
+    let other = SearchRequest {
+        kw: "other".into(),
+        ..query()
+    };
+    assert!(service.search(other).await.is_err());
+    service.shutdown().await
+}
+
+#[tokio::test]
+async fn branches_sharing_one_slot_share_its_byte_limit_until_completion() -> Result<()> {
+    let mut settings = config();
+    settings.budget.max_batches = 1;
+    settings.budget.batch_bytes = 2048;
+    let service = Service::with_plugins(settings, vec![Arc::new(ScriptedSource::new("public"))])?;
+    let account = Arc::new(ScriptedSource {
+        scope: Some([1; 16]),
+        ..ScriptedSource::new("account")
+    });
+    // Each source uses the keyword as its title. Either record fits, but not both.
+    let result = service
+        .prepare_search_with_session(
+            SearchRequest {
+                kw: "x".repeat(1024),
+                ..query()
+            },
+            Some(account),
+        )
+        .await?
+        .render();
+    let mut states = [
+        result.sources["plugin"].state,
+        result.sources["account"].state,
+    ];
+    states.sort_unstable();
+    assert_eq!(states, ["budget_exhausted", "succeeded"]);
+    assert_eq!(result.total, 1);
+    assert_eq!(service.resources()["active_batches"], 0);
+    assert_eq!(service.search(query()).await?.total, 1);
     service.shutdown().await
 }
 
@@ -1291,6 +1763,7 @@ async fn admission_rejects_full_queue_and_respects_timeouts() -> Result<()> {
     let service = Service::with_plugins(
         Config {
             search_admission_wait: Duration::from_millis(750),
+            search_admission_max_waiters: 3,
             ..config()
         },
         vec![Arc::new(OutOfOrder(AtomicUsize::new(1)))],
@@ -1298,18 +1771,52 @@ async fn admission_rejects_full_queue_and_respects_timeouts() -> Result<()> {
     let busy = service
         .owners
         .try_acquire_many(service.config.budget.max_batches as u32)?;
-    let queued = service
-        .admission_waiters
-        .try_acquire_many(MAX_ADMISSION_WAITERS as u32)?;
+    let queued = service.admission_waiters.try_acquire_many(3)?;
+    assert_eq!(service.resources()["admission_max_waiters"], 3);
+    assert_eq!(service.resources()["admission_waiters"], 3);
     let start = Instant::now();
     assert!(service.search(query()).await.is_err());
     assert_eq!(start.elapsed(), Duration::ZERO);
     drop(queued);
-    assert!(service.search(query()).await.is_err());
+    let (first, second) = tokio::join!(service.search(query()), service.search(query()));
+    assert!(first.is_err() && second.is_err());
     assert_eq!(start.elapsed(), Duration::from_millis(750));
     assert_eq!(service.resources()["admission_waiters"], 0);
     drop(busy);
     assert_eq!(service.search(query()).await?.total, 1);
+    service.shutdown().await
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_tg_batches_leave_source_permits_for_plugins() -> Result<()> {
+    let service = Service::with_plugins(
+        Config {
+            concurrency: 2,
+            outbound: 2, // One request at a time to t.me, across all keywords.
+            tg_backfill: true,
+            ..config()
+        },
+        vec![Arc::new(OutOfOrder(AtomicUsize::new(1)))],
+    )?;
+    let channel = Arc::new(Script(AtomicUsize::new(0)));
+    for word in ["first", "second"] {
+        service
+            .subscribe_tg(
+                &[channel.name().into()],
+                &SearchRequest {
+                    kw: word.into(),
+                    ..query()
+                },
+                &SearchAdmission::new(false),
+                || vec![channel.clone()],
+            )
+            .await?;
+    }
+    sleep(Duration::from_millis(1)).await;
+    assert_eq!(channel.0.load(Ordering::SeqCst), 1);
+    let start = Instant::now();
+    assert_eq!(service.search(query()).await?.total, 1);
+    assert_eq!(start.elapsed(), Duration::ZERO);
     service.shutdown().await
 }
 
@@ -1336,12 +1843,7 @@ async fn dispatch_only_starts_granted_work_and_large_conc_cannot_shorten_the_bud
         },
         plugins.iter().map(|p| p.clone() as Source).collect(),
     )?;
-    let key = cache_key(
-        "plugin",
-        "movie",
-        &service.plugin_names,
-        &Default::default(),
-    )?;
+    let key = plugin_key("a");
     let start = Instant::now();
     let handle = service.clone();
     let task = tokio::spawn(async move {

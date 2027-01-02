@@ -1324,12 +1324,12 @@ mod tests {
             req: SearchRequest {
                 kw: "demo".into(),
                 res: "all".into(),
-                validity: Some(mode),
+                validity: mode,
                 ..Default::default()
             },
             plugins: vec![],
             tg: None,
-            plugin_progress: Some(Progress::cached(Arc::new(pansou_cache::Snapshot {
+            plugin_progress: vec![Progress::cached(Arc::new(pansou_cache::Snapshot {
                 records: vec![Record {
                     unique_id: "dygang-1".into(),
                     title: "Demo".into(),
@@ -1342,7 +1342,7 @@ mod tests {
                     ..Default::default()
                 }],
                 ..Default::default()
-            }))),
+            }))],
             supplements: vec![],
         };
         let before = service

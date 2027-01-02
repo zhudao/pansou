@@ -491,6 +491,7 @@ def search_concurrency_cases(go, rust):
     seen = []
     peak = 0
     gate = threading.Condition()
+    wait_for_pair = True
 
     class Proxy(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -513,8 +514,9 @@ def search_concurrency_cases(go, rust):
                     active += 1
                     seen.append(target.hostname)
                     peak = max(peak, active)
-                    gate.notify_all()
-                    gate.wait_for(lambda: len(seen) == 2, timeout=0.5)
+                    if wait_for_pair:
+                        gate.notify_all()
+                        gate.wait_for(lambda: len(seen) == 2, timeout=0.5)
                     active -= 1
             body = data.encode()
             self.send_response(200)
@@ -525,6 +527,21 @@ def search_concurrency_cases(go, rust):
 
         def log_message(self, *_args):
             pass
+
+    def check_cache(port, plugins, listings, **options):
+        with gate:
+            seen.clear()
+        body = json.dumps(dict(kw="仙逆", src="plugin", res="results", plugins=plugins, **options))
+        code, _, response = request(port, "POST", "/api/search", body, {"Content-Type": "application/json"})
+        data = response["data"]
+        titles = {row["unique_id"].partition("-")[0]: row["title"] for row in data.get("results", [])}
+        name = f"Rust plugin cache {plugins} {options}"
+        compare(name, (code, data["total"], sorted(titles)), (200, len(plugins), sorted(plugins)))
+        with gate:
+            compare(f"{name} upstream listings", seen, listings)
+        if not listings:
+            compare(f"{name} state", data["sources"]["plugin"]["state"], "cached")
+        return titles
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Proxy) as proxy:
         worker = threading.Thread(target=proxy.serve_forever)
@@ -552,16 +569,34 @@ def search_concurrency_cases(go, rust):
                         compare(f"{label} concurrency {concurrency}/{outbound}/{conc}",
                                 (code, data["data"]["total"], sorted(seen), peak),
                                 (200, 2, ["kkv.q-23.cn", "www.1lou.me"], expected))
+            wait_for_pair = False
+            both = ["kkv", "lou1"]
+            with tempfile.TemporaryDirectory() as cache:
+                options = {**env, "CACHE_ENABLED": "true", "CACHE_PATH": cache}
+                with server(rust, options) as port:
+                    check_cache(port, ["kkv"], ["kkv.q-23.cn"])
+                    check_cache(port, both, ["www.1lou.me"])
+                    check_cache(port, ["lou1"], [])
+                    check_cache(port, ["lou1", "kkv"], [], ext={"title_en": "Other", "request_id": 1})
+                    kkv["detail"] = kkv["detail"].replace("合集", "补档")
+                    check_cache(port, ["kkv"], ["kkv.q-23.cn"], refresh=True)
+                    combined = check_cache(port, both, [])
+                    compare("Rust combined search uses refreshed KKV", combined["kkv"], "仙逆 & 补档")
+                with server(rust, options) as port:
+                    compare("Rust restored plugin results", check_cache(port, both, []), combined)
         finally:
             proxy.shutdown()
             worker.join()
 
 
+def woniu_account_id(user):
+    return hashlib.sha256((user + "pansou_woniu_secret_2026").encode()).hexdigest()
+
+
 def woniu_cases(go, rust):
     user = "fixture-account"
-    salt = "contract-fixture-salt"
     root = "/woniu/"
-    account_id = hashlib.sha256((user + salt).encode()).hexdigest()
+    account_id = woniu_account_id(user)
     hashed = root + account_id
     original = "https://wn4k.com"
     replacement = "https://fixture.invalid"
@@ -569,7 +604,6 @@ def woniu_cases(go, rust):
         "AUTH_ENABLED": "1",
         "AUTH_USERS": "alice:local-fixture,bob:fixture",
         "AUTH_JWT_SECRET": "pansou-http-contract-test-key",
-        "WONIU_HASH_SALT": salt,
     }
     headers = {"Content-Type": "application/json"}
     login = json.dumps({"username": "alice", "password": "local-fixture"})
@@ -742,7 +776,7 @@ def woniu_session_cases(rust):
         return {**headers, "Authorization": f"Bearer {data['token']}"}
 
     def manage(port, headers, action, account="one", **data):
-        account_id = hashlib.sha256((account + "contract").encode()).hexdigest()
+        account_id = woniu_account_id(account)
         code, _, response = request(port, "POST", "/woniu/" + account_id,
                                     json.dumps(dict(action=action, **data)), headers)
         compare(f"Rust Woniu session {action} HTTP", code, 200)
@@ -760,8 +794,9 @@ def woniu_session_cases(rust):
             result = request(port, method, "/api/search?" + urlencode(params), headers=headers)
         code, fields, data = result
         compare("Rust Woniu search HTTP", code, 200)
-        return fields.get("cache-control"), [(link["url"], link["password"])
-            for record in data["data"].get("results", []) for link in record["links"]]
+        compare("Rust Woniu search cache policy", fields.get("cache-control"), "private, no-store")
+        return [(link["url"], link["password"])
+                for record in data["data"].get("results", []) for link in record["links"]]
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Site) as site, tempfile.TemporaryDirectory() as cache:
         worker = threading.Thread(target=site.serve_forever, daemon=True)
@@ -770,10 +805,9 @@ def woniu_session_cases(rust):
             base = f"http://127.0.0.1:{site.server_port}"
             settings = {"CACHE_PATH": cache, "CACHE_ENABLED": "1", "PROXY": "",
                         "ASYNC_RESPONSE_TIMEOUT": "1",
-                        "ENABLED_PLUGINS": "woniu", "AUTH_ENABLED": "1", "AUTH_USERS": "admin:fixture,guest:fixture",
-                        "WONIU_HASH_SALT": "contract"}
+                        "ENABLED_PLUGINS": "woniu", "AUTH_ENABLED": "1", "AUTH_USERS": "admin:fixture,guest:fixture"}
             directory = Path(cache) / "accounts"
-            account_id = hashlib.sha256(b"onecontract").hexdigest()
+            account_id = woniu_account_id("one")
             account_file = directory / "woniu" / f"{account_id}.json"
             config_file = directory / "woniu/woniu_config.json"
             state_file = directory / "woniu/state.json"
@@ -785,7 +819,7 @@ def woniu_session_cases(rust):
                 compare("Rust Woniu refuses cross-origin verification redirect", login(port, admin, "one", "redirect"), False)
                 compare("Rust Woniu cross-origin request count", sum(n for (path, _), n in calls.items() if path == "/must-not-follow"), 0)
                 compare("Rust Woniu valid credentials", login(port, admin, "one", "first"), True)
-                expected = ("no-store", [("https://pan.quark.cn/s/first?pwd=a123", "a123")])
+                expected = [("https://pan.quark.cn/s/first?pwd=a123", "a123")]
                 compare("Rust Woniu authenticated search", search(port, admin), expected)
                 compare("Rust Woniu ordinary user search", search(port, guest, "POST"), expected)
                 compare("Rust Woniu management search requires matching account",
@@ -800,7 +834,7 @@ def woniu_session_cases(rust):
                 compare("Rust Woniu removes second session", manage(port, admin, "logout", "two")["success"], True)
                 compare("Rust Woniu replaces session", login(port, admin, "one", "next"), True)
                 compare("Rust Woniu re-login cache isolation", search(port, admin, "POST"),
-                        ("no-store", [("https://pan.quark.cn/s/next?pwd=a123", "a123")]))
+                        [("https://pan.quark.cn/s/next?pwd=a123", "a123")])
             compare("Rust Woniu never persists login password", b"fixture-upstream-password" in account_file.read_bytes(), False)
             compare("Rust Woniu account file mode", account_file.stat().st_mode & 0o777, 0o600)
             databases = list((Path(cache) / "search").glob("search*.redb"))
@@ -844,7 +878,7 @@ def woniu_session_cases(rust):
                     compare(f"Rust {plugin} removed legacy record",
                             (directory / f"{plugin}-{native_id}.json").exists(), False)
                 compare("Rust Woniu restores session after restart", search(port, admin),
-                        ("no-store", [("https://pan.quark.cn/s/next?pwd=a123", "a123")]))
+                        [("https://pan.quark.cn/s/next?pwd=a123", "a123")])
                 compare("Rust Woniu restarts with a cold search cache", calls["/voddetail/123/", "next"], before + 1)
                 result = []
                 slow = threading.Thread(target=lambda: result.append(login(port, admin, "one", "slow")))
@@ -857,27 +891,27 @@ def woniu_session_cases(rust):
                     release_login.set()
                     slow.join()
                 compare("Rust Woniu rejects obsolete concurrent login", result, [False])
-                compare("Rust Woniu switch back does not restore old session", search(port, admin), (None, []))
+                compare("Rust Woniu switch back does not restore old session", search(port, admin), [])
                 compare("Rust Woniu upstream-revoked session setup", login(port, admin, "one", "expired"), True)
                 data = manage(port, admin, "test_search", keyword="Fixture")
                 compare("Rust Woniu redirected session is unusable", data["success"], False)
                 compare("Rust Woniu revoked account state", manage(port, admin, "get_status")["data"]["status"], "expired")
             with server(rust, settings) as port:
                 admin = token(port, "admin")
-                compare("Rust Woniu restart keeps invalidation", search(port, admin), (None, []))
+                compare("Rust Woniu restart keeps invalidation", search(port, admin), [])
                 compare("Rust Woniu login before local logout", login(port, admin, "one", "logout"), True)
                 compare("Rust Woniu local logout", manage(port, admin, "logout")["success"], True)
                 compare("Rust Woniu remote logout attempt", calls["/user/logout.html", "logout"], 1)
                 compare("Rust Woniu logout drops account", account_file.exists(), False)
-                compare("Rust Woniu logout blocks search", search(port, admin), (None, []))
+                compare("Rust Woniu logout blocks search", search(port, admin), [])
                 compare("Rust Woniu login before expiry fixture", login(port, admin, "one", "local-expiry"), True)
-                compare("Rust Woniu cache before expiry fixture", bool(search(port, admin)[1]), True)
+                compare("Rust Woniu cache before expiry fixture", bool(search(port, admin)), True)
             saved = json.loads(account_file.read_text())
             saved["session"]["status"]["expires_at"] = 0
             account_file.write_text(json.dumps(saved))
             with server(rust, settings) as port:
                 admin = token(port, "admin")
-                compare("Rust Woniu expired cookie cannot reuse cached search", search(port, admin), (None, []))
+                compare("Rust Woniu expired cookie cannot reuse cached search", search(port, admin), [])
                 compare("Rust Woniu local expiry status", manage(port, admin, "get_status")["data"]["status"], "expired")
         finally:
             site.shutdown()

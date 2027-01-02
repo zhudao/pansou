@@ -15,13 +15,7 @@ use pansou_core::{Config, SearchRequest, csv};
 use pansou_service::{CheckRequest, CheckRequestError, Service};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::{Duration, SystemTime},
-};
+use std::{net::Ipv4Addr, sync::Arc};
 use tower_http::compression::{CompressionLayer, CompressionLevel, predicate::SizeAbove};
 
 mod auth;
@@ -65,7 +59,8 @@ fn parse_query(query: &str) -> Result<SearchRequest> {
                     serde::de::value::Error,
                 >::new(value))
             })
-            .transpose()?,
+            .transpose()?
+            .unwrap_or_default(),
         channels: csv(get("channels")),
         plugins: csv(get("plugins")),
         cloud_types: csv(get("cloud_types")),
@@ -89,14 +84,12 @@ fn parse_query(query: &str) -> Result<SearchRequest> {
 }
 async fn search_get(
     State(service): State<Arc<Service>>,
-    Extension(views): Extension<Arc<Views>>,
     Extension(management): Extension<Arc<Management>>,
     user: Option<Extension<auth::User>>,
     RawQuery(query): RawQuery,
 ) -> Response {
     respond(
         service,
-        &views,
         &management,
         user.as_ref().map(|user| &user.0),
         parse_query(query.as_deref().unwrap_or_default()),
@@ -105,7 +98,6 @@ async fn search_get(
 }
 async fn search_post(
     State(service): State<Arc<Service>>,
-    Extension(views): Extension<Arc<Views>>,
     Extension(management): Extension<Arc<Management>>,
     user: Option<Extension<auth::User>>,
     body: Result<Bytes, BytesRejection>,
@@ -115,7 +107,6 @@ async fn search_post(
         Ok(bytes) => {
             respond(
                 service,
-                &views,
                 &management,
                 user.as_ref().map(|user| &user.0),
                 serde_json::from_slice(&bytes).map_err(Into::into),
@@ -179,84 +170,9 @@ fn check_response<T: serde::Serialize>(result: Result<T, CheckRequestError>) -> 
         Err(CheckRequestError::Proxy) => fail(StatusCode::BAD_REQUEST, "无效的代理参数"),
     }
 }
-#[derive(Clone)]
-struct EncodedView {
-    json: Bytes,
-    ranking_deadline: Option<SystemTime>,
-}
-
-struct Views {
-    cache: moka::future::Cache<pansou_service::ViewKey, EncodedView>,
-    hits: AtomicU64,
-}
-
-impl Views {
-    fn new(bytes: usize) -> Self {
-        Self {
-            cache: moka::future::Cache::builder()
-                .max_capacity(bytes as u64)
-                .time_to_live(Duration::from_secs(60))
-                .weigher(|_, value: &EncodedView| {
-                    (value.json.len() + 768).min(u32::MAX as usize) as u32
-                })
-                .build(),
-            hits: AtomicU64::new(0),
-        }
-    }
-    async fn render(
-        &self,
-        service: &Service,
-        view: pansou_service::SearchView,
-        user: Option<&str>,
-    ) -> Result<Response> {
-        let json = |body: Bytes| {
-            (
-                [(axum::http::header::CONTENT_TYPE, "application/json")],
-                body,
-            )
-                .into_response()
-        };
-        let key = view.cache_key();
-        if let Some(key) = &key
-            && let Some(value) = self.cache.get(key).await
-            && value
-                .ranking_deadline
-                .is_none_or(|end| SystemTime::now() < end)
-        {
-            self.hits.fetch_add(1, Ordering::Relaxed);
-            return Ok(json(value.json));
-        }
-        let data = service.render_search_for(view, user).await;
-        let tag_view_available =
-            !key.as_ref().is_some_and(|key| key.wants_tags()) || data.tags_version.is_some();
-        let ranking_deadline = data.ranking_deadline;
-        let response = Success {
-            code: 0,
-            message: "success",
-            data,
-        };
-        let bytes = Bytes::from(serde_json::to_vec(&response)?);
-        if let Some(key) = key
-            && tag_view_available
-            && bytes.len() <= 256 << 10
-        {
-            self.cache
-                .insert(
-                    key,
-                    EncodedView {
-                        json: bytes.clone(),
-                        ranking_deadline,
-                    },
-                )
-                .await;
-        }
-        Ok(json(bytes))
-    }
-}
 
 async fn respond(
     service: Arc<Service>,
-    views: &Views,
     management: &Management,
     user: Option<&auth::User>,
     request: Result<SearchRequest>,
@@ -283,55 +199,43 @@ async fn respond(
     }
     request.src = src.to_owned();
     request.res = res.to_owned();
-    let has_validity = request.validity.is_some();
     let sessions = management.sessions(&request);
-    let response = async {
-        let mut response = if sessions.is_empty() {
-            let view = service.prepare_search(request).await?;
-            views
-                .render(&service, view, user.map(auth::User::name))
-                .await?
-        } else if sessions.iter().any(|plugin| !plugin.session_valid()) {
-            fail(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "上游登录态已失效，请更新会话",
-            )
-        } else {
-            let view = service
-                .prepare_search_with_sessions(request, &sessions)
-                .await?;
-            let response = views
-                .render(&service, view, user.map(auth::User::name))
-                .await?;
-            if sessions.iter().any(|plugin| !plugin.session_valid()) {
+    let headers = [(header::CACHE_CONTROL, "private, no-store")];
+    let session_error = || {
+        sessions
+            .iter()
+            .any(|plugin| !plugin.session_valid())
+            .then(|| {
                 fail(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "上游登录态已失效，请更新会话",
                 )
-            } else {
-                response
-            }
-        };
-        if has_validity || !sessions.is_empty() {
-            let policy = if has_validity {
-                "private, no-store"
-            } else {
-                "no-store"
-            };
-            response
-                .headers_mut()
-                .insert(header::CACHE_CONTROL, HeaderValue::from_static(policy));
-        }
-        Ok::<_, anyhow::Error>(response)
+            })
+    };
+    if let Some(error) = session_error() {
+        return (headers, error).into_response();
     }
-    .await;
-    match response {
-        Ok(response) => response,
+    let view = match service
+        .prepare_search_with_sessions(request, &sessions)
+        .await
+    {
+        Ok(view) => view,
         Err(error) => {
-            tracing::warn!(%error,"search failed");
-            fail(StatusCode::SERVICE_UNAVAILABLE, "搜索服务暂不可用")
+            tracing::warn!(%error, "search failed");
+            return fail(StatusCode::SERVICE_UNAVAILABLE, "搜索服务暂不可用");
         }
-    }
+    };
+    let data = service
+        .render_search_for(view, user.map(auth::User::name))
+        .await;
+    let response = Json(Success {
+        code: 0,
+        message: "success",
+        data,
+    })
+    .into_response();
+    // A session may have been revoked while collecting or rendering the results.
+    (headers, session_error().unwrap_or(response)).into_response()
 }
 #[derive(serde::Serialize)]
 struct Success {
@@ -342,8 +246,8 @@ struct Success {
 
 async fn health(
     State(service): State<Arc<Service>>,
+    Extension(limits): Extension<http::Limits>,
     Extension(auth): Extension<auth::Settings>,
-    Extension(views): Extension<Arc<Views>>,
     Extension(management): Extension<Arc<Management>>,
 ) -> Json<Value> {
     let config = &service.config;
@@ -365,8 +269,9 @@ async fn health(
         data["magnet_activity_version"] = json!(1);
         data["magnet_activity_mode"] = json!(mode);
     }
-    data["resources"]["view_cache_weight"] = json!(views.cache.weighted_size());
-    data["resources"]["view_cache_hits"] = json!(views.hits.load(Ordering::Relaxed));
+    data["resources"]["http"] = limits.report();
+    data["resources"]["tokio_worker_threads"] =
+        json!(tokio::runtime::Handle::current().metrics().num_workers());
     if config.plugins_enabled {
         let mut names = service.plugin_names();
         names.extend(account_plugins);
@@ -411,13 +316,15 @@ async fn cors(request: axum::extract::Request, next: Next) -> Response {
 
 #[cfg(test)]
 fn router(service: Arc<Service>, auth: auth::Settings) -> Router {
-    build_router(service, auth, Arc::default())
+    let limits = http::Limits::from_env(&service.config);
+    build_router(service, auth, Arc::default(), limits)
 }
 
 fn build_router(
     service: Arc<Service>,
     auth: auth::Settings,
     management: Arc<Management>,
+    limits: http::Limits,
 ) -> Router {
     let mut protected = Router::new()
         .route("/api/search", get(search_get).post(search_post))
@@ -432,14 +339,11 @@ fn build_router(
         ));
     }
     let router = protected
-        .route("/api/health", get(health))
+        .route("/api/health", get(health).layer(Extension(limits)))
         .route("/api/auth/login", post(auth::login))
         .route("/api/auth/logout", post(auth::logout))
         .layer(Extension(auth))
         .layer(Extension(management))
-        .layer(Extension(Arc::new(Views::new(
-            service.config.budget.view_cache_bytes,
-        ))))
         .layer(DefaultBodyLimit::max(1 << 20))
         .layer(middleware::from_fn(cors));
     let router = if service.config.http_compression {
@@ -495,8 +399,16 @@ async fn stop_or_reload(
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    let workers = Config::worker_threads();
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .enable_all()
+        .build()?
+        .block_on(run(workers))
+}
+
+async fn run(workers: usize) -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -508,11 +420,14 @@ async fn main() -> Result<()> {
     } else {
         auth::Auth::from_env()?
     };
-    let workers = tokio::runtime::Handle::current().metrics().num_workers();
     let config = Config::with_workers(workers);
     let limits = http::Limits::from_env(&config);
-    let host = if local_test { "127.0.0.1" } else { "0.0.0.0" };
-    let listener = tokio::net::TcpListener::bind((host, config.port)).await?;
+    let host = if local_test {
+        Ipv4Addr::LOCALHOST
+    } else {
+        Ipv4Addr::UNSPECIFIED
+    };
+    let listener = limits.listen(std::net::SocketAddrV4::new(host, config.port))?;
     let service = Service::new(config)?;
     let management = Arc::new(Management::new(&service.config)?);
     tracing::info!(workers,cpus=?std::thread::available_parallelism(),budget=?service.config.budget,"resource plan");
@@ -541,7 +456,7 @@ async fn main() -> Result<()> {
         "PanSou started"
     );
     management.start(&service);
-    let app = build_router(service.clone(), auth, management.clone());
+    let app = build_router(service.clone(), auth, management.clone(), limits);
     http::serve(listener, app, limits, shutdown).await;
     management.shutdown().await;
     service.shutdown().await?;

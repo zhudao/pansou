@@ -1,17 +1,22 @@
 use anyhow::{Result, ensure};
+use futures_util::{
+    StreamExt,
+    future::join_all,
+    stream::{self, FuturesUnordered},
+};
 use pansou_cache::{KeyLocks, Snapshot, Store, Write};
 use pansou_core::{
-    Config, SearchRequest, SearchResponse, SourceStatus, cache_key_with_scopes, unique_records,
+    Config, PluginKeys, SearchRequest, SearchResponse, SourceStatus, tg_cache_key, unique_records,
 };
 use pansou_net::{Http, ProxyConfig};
-use pansou_plugins::{AsyncPlugin, BatchData, SearchContext, Telegram, builtin_plugins};
+use pansou_plugins::{AsyncPlugin, SearchContext, Telegram, builtin_plugins};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex as StdMutex, RwLock},
+    sync::{Arc, Mutex as StdMutex, RwLock, atomic::AtomicUsize},
     time::Duration,
 };
 use tokio::{
-    sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, watch},
+    sync::{Mutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore, mpsc, watch},
     task::JoinSet,
     time::{Instant, sleep_until, timeout_at},
 };
@@ -33,13 +38,12 @@ pub use check::{
 pub use liveness::Report as LivenessReport;
 pub use reachability::TgHealth;
 use reachability::{Gate, PROBE_BUDGET};
-pub use view::{SearchView, ViewKey};
+pub use view::SearchView;
 
 #[cfg(test)]
 mod tests;
 
 type Source = Arc<dyn AsyncPlugin>;
-const MAX_ADMISSION_WAITERS: usize = 16;
 
 pub fn publish_budget(window: Duration) -> Duration {
     window
@@ -101,10 +105,34 @@ impl Progress {
             pending: self.pending,
         }
     }
+
+    // A combined read can span many individually full batches. Apply the same
+    // payload limit as a cold plugin batch, keeping each source intact.
+    fn within_budget(mut self, remaining: &mut usize) -> Self {
+        let bytes = self
+            .snapshot
+            .records
+            .iter()
+            .map(pansou_core::Record::payload_bytes)
+            .sum();
+        if let Some(left) = remaining.checked_sub(bytes) {
+            *remaining = left;
+        } else {
+            self.snapshot = Arc::new(Snapshot {
+                generation: self.snapshot.generation,
+                revision: self.snapshot.revision,
+                ..Default::default()
+            });
+            self.pending = 0;
+            self.state = "budget_exhausted";
+        }
+        self
+    }
 }
 struct Flight {
     tx: watch::Sender<Progress>,
     batch_deadline: Instant,
+    session: Option<[u8; 16]>,
     // A forced refresh bypassed the cache, so a reader may still find a hit.
     refresh: bool,
 }
@@ -118,19 +146,29 @@ enum Subscription {
 }
 
 impl Subscription {
-    fn has_cached_records(&self) -> bool {
-        matches!(self, Self::Ready(p) if matches!(p.state, "cached" | "partial") && !p.snapshot.records.is_empty())
+    fn overloaded() -> Self {
+        Self::Ready(Progress {
+            state: "overloaded",
+            ..Progress::unreachable()
+        })
     }
 
-    async fn read(self, wait: bool) -> Progress {
+    fn has_cached_records(&self) -> bool {
+        matches!(self, Self::Ready(p) if !p.snapshot.records.is_empty())
+    }
+
+    async fn wait(&mut self) {
+        if let Self::Running { rx, deadline } = self
+            && *deadline > Instant::now()
+        {
+            let _ = timeout_at(*deadline, rx.wait_for(|p| p.state != "running")).await;
+        }
+    }
+
+    fn progress(self) -> Progress {
         match self {
             Self::Ready(progress) => progress,
-            Self::Running { mut rx, deadline } => {
-                if wait && deadline > Instant::now() {
-                    let _ = timeout_at(deadline, rx.wait_for(|p| p.state != "running")).await;
-                }
-                rx.borrow().clone()
-            }
+            Self::Running { rx, .. } => rx.borrow().clone(),
         }
     }
 }
@@ -149,6 +187,7 @@ impl Flight {
 
 #[derive(Default)]
 struct Outcome {
+    output: usize,
     independent_details: bool,
     yielded: usize,
     error: Option<pansou_plugins::PluginError>,
@@ -170,27 +209,142 @@ impl Outcome {
     fn succeeded(&self) -> bool {
         self.finished.is_some() && self.error.is_none()
     }
+
+    fn usable(&self) -> bool {
+        self.yielded > 0 && self.verified()
+    }
 }
 type FlightSlot = Arc<Mutex<Option<Arc<Flight>>>>;
 
-#[derive(Clone, Copy)]
-enum SearchCache {
-    Shared,
-    Session,
-    // A completed empty contribution is reusable only alongside a positive hit.
+// Keep a cold slot locked until the batch has a permit and a running owner.
+// Dropping a cancelled request releases all its reservations.
+struct Vacant {
+    key: String,
+    active: OwnedMutexGuard<Option<Arc<Flight>>>,
+    empty: Option<Arc<Snapshot>>,
+}
+
+enum Lookup {
+    Subscribed(Subscription),
+    Vacant(Vacant),
+}
+
+enum PluginGroup<'a> {
+    Main { remaining: &'a mut usize },
     Supplement { reuse_empty: bool },
 }
 
-struct Batch {
-    slot: FlightSlot,
+impl PluginGroup<'_> {
+    fn ready(&mut self, progress: Progress) -> Subscription {
+        Subscription::Ready(match self {
+            Self::Main { remaining } => progress.within_budget(remaining),
+            Self::Supplement { .. } => progress,
+        })
+    }
+}
+
+enum BatchSources<'a> {
+    Telegram(Vec<Source>),
+    Plugins {
+        selected: &'a [Source],
+        remember_empty: bool,
+    },
+}
+
+struct Output {
     key: String,
+    slot: FlightSlot,
+    flight: Arc<Flight>,
+    // Telegram channels share one output. Each plugin owns its own output.
+    plugin: Option<Source>,
+}
+
+struct Completion {
+    progress: Progress,
+    cacheable: bool,
+    restore_on_empty: bool,
+}
+
+struct SnapshotReservation {
+    _slot: OwnedSemaphorePermit,
+    remaining_bytes: Arc<AtomicUsize>,
+}
+
+// Only new batches started by this request can share its snapshot space.
+// Subscribing to another request's flight never grants capacity.
+struct SearchAdmission {
+    start: Instant,
+    wait_for_completion: bool,
+    reservation: Mutex<Option<Arc<SnapshotReservation>>>,
+}
+
+impl SearchAdmission {
+    fn new(wait_for_completion: bool) -> Self {
+        Self {
+            start: Instant::now(),
+            wait_for_completion,
+            reservation: Mutex::new(None),
+        }
+    }
+
+    fn deadline(&self, config: &Config, batch_deadline: Instant) -> Instant {
+        if self.wait_for_completion {
+            self.start + config.plugin_timeout
+        } else {
+            batch_deadline.min(self.start + config.window)
+        }
+    }
+}
+
+struct Batch {
+    outputs: Vec<Output>,
     is_tg: bool,
-    cache: SearchCache,
+    remember_empty: bool,
     sources: Vec<Source>,
     keyword: String,
     concurrency: usize,
     backfill: bool,
     context: SearchContext,
+}
+
+type Publication = (Arc<str>, std::ops::Range<usize>);
+
+impl Batch {
+    async fn unsubscribed(&self) {
+        while let Some(output) = self
+            .outputs
+            .iter()
+            .find(|output| output.flight.tx.receiver_count() > 0)
+        {
+            output.flight.tx.closed().await;
+        }
+    }
+
+    fn publish(
+        &self,
+        (name, rows): (Arc<str>, Vec<pansou_core::Record>),
+        outcomes: &mut HashMap<Arc<str>, Outcome>,
+        publications: &mut Vec<Publication>,
+    ) {
+        let Some(outcome) = outcomes.get_mut(&name) else {
+            return;
+        };
+        outcome.yielded += if self.is_tg {
+            rows.len()
+        } else {
+            rows.iter().map(|row| row.links.len()).sum()
+        };
+        let output = &self.outputs[outcome.output];
+        output.flight.update_running(|progress| {
+            let snapshot = Arc::make_mut(&mut progress.snapshot);
+            let start = snapshot.records.len();
+            snapshot.records.extend(rows);
+            if self.is_tg && snapshot.records.len() > start {
+                publications.push((name, start..snapshot.records.len()));
+            }
+            snapshot.revision += 1;
+        });
+    }
 }
 
 pub struct Service {
@@ -206,6 +360,7 @@ pub struct Service {
     tasks: TaskTracker,
     cancel: DropGuard,
     logical: Arc<Semaphore>,
+    tg_slots: Arc<Semaphore>,
     owners: Arc<Semaphore>,
     admission_waiters: Semaphore,
     liveness: StdMutex<liveness::Registry>,
@@ -232,7 +387,7 @@ impl Service {
     }
 
     pub fn with_plugins_and_proxy(
-        mut config: Config,
+        config: Config,
         plugins: Vec<Source>,
         proxy: ProxyConfig,
     ) -> Result<Arc<Self>> {
@@ -250,11 +405,6 @@ impl Service {
             );
         }
         let http = Arc::new(Http::with_proxy(config.outbound, &config.budget, proxy)?);
-        config.budget.l1_bytes += std::mem::take(&mut config.budget.view_cache_bytes);
-        if config.cache.is_some() {
-            config.budget.view_cache_bytes = (config.budget.l1_bytes / 8).min(2 << 20);
-            config.budget.l1_bytes -= config.budget.view_cache_bytes;
-        }
         let (store, disk) = Store::open_with_checks(&config)?;
         let mut check = CheckService::with_limits(
             http.limits().clone(),
@@ -268,12 +418,13 @@ impl Service {
             .map(|disk| disk.key("adaptive-v1", "", &hex::encode(http.proxy_scope()), ""));
         let timing = StdMutex::new(timing::Timing::new(&config, &plugins, scope));
         Ok(Arc::new(Self {
+            tg_slots: Arc::new(Semaphore::new(http.limits().per_host())),
             http,
             tg_gate: Arc::default(),
             store,
             logical: Arc::new(Semaphore::new(config.concurrency.max(1))),
             owners: Arc::new(Semaphore::new(config.budget.max_batches)),
-            admission_waiters: Semaphore::new(MAX_ADMISSION_WAITERS),
+            admission_waiters: Semaphore::new(config.search_admission_max_waiters),
             liveness: StdMutex::new(liveness::Registry::default()),
             check,
             config,
@@ -300,10 +451,15 @@ impl Service {
                 .unwrap_or_else(std::sync::PoisonError::into_inner).adaptive.report(),
             "response_reserved_bytes":response,
             "parser_reserved_bytes":parser,
+            "source_concurrency":self.config.concurrency,
+            "outbound_limit":self.config.outbound,
+            "outbound_per_host":limits.per_host(),
+            "admission_wait_ms":self.config.search_admission_wait.as_millis(),
             "outbound_attempts":limits.started_attempts(),
             "outbound_active":self.config.outbound.max(1)-limits.available_attempts(),
             "active_batches":self.config.budget.max_batches-self.owners.available_permits(),
-            "admission_waiters":MAX_ADMISSION_WAITERS-self.admission_waiters.available_permits(),
+            "admission_max_waiters":self.config.search_admission_max_waiters,
+            "admission_waiters":self.config.search_admission_max_waiters-self.admission_waiters.available_permits(),
         })
     }
     pub fn plugin_names(&self) -> Vec<&str> {
@@ -394,11 +550,12 @@ impl Service {
 
     async fn prepare_search_bounded(
         self: &Arc<Self>,
-        req: SearchRequest,
+        mut req: SearchRequest,
         sessions: &[Source],
         wait_for_completion: bool,
     ) -> Result<SearchView> {
-        let start = Instant::now();
+        ensure!(!self.cancel.token().is_cancelled(), "service stopping");
+        let admission = SearchAdmission::new(wait_for_completion);
         let channels: &[String] = if req.src == "plugin" {
             &[]
         } else if req.channels.is_empty() {
@@ -410,6 +567,7 @@ impl Service {
         let plugins: Vec<Source> = if req.src == "tg" {
             Vec::new()
         } else {
+            pansou_core::normalize_plugin_aliases(&mut req.plugins);
             let registry = self
                 .plugins
                 .read()
@@ -425,7 +583,7 @@ impl Service {
                     "invalid request session source"
                 );
             }
-            // Pin the rules and upstream session for both the key and the batch.
+            // Hold the selected instances through lookup, dispatch and rendering.
             registry
                 .iter()
                 .chain(sessions)
@@ -436,96 +594,85 @@ impl Service {
                 .cloned()
                 .collect()
         };
-        // Only sessions supplied by the caller are private. A registered source may
-        // also have a cache scope and still reuse its on-disk snapshot after restart.
-        let is_session = |p: &Source| sessions.iter().any(|session| Arc::ptr_eq(p, session));
+        // Preserve the HTTP progress groups even when every plugin is cached separately.
+        let is_session = |p: &Source| sessions.iter().any(|s| Arc::ptr_eq(p, s));
         let mut independent = Vec::new();
-        let mut batch_plugins = plugins.as_slice();
+        let mut main = plugins.as_slice();
         let combined;
-        if plugins.len() > 1 && sessions.iter().any(|p| p.independent_session_batch()) {
-            (independent, combined) = plugins
-                .iter()
-                .cloned()
-                .partition::<Vec<_>, _>(|p| p.independent_session_batch() && is_session(p));
-            batch_plugins = &combined;
+        if plugins.len() > 1 && !sessions.is_empty() {
+            let has_public = plugins.iter().any(|p| !is_session(p));
+            (independent, combined) = plugins.iter().cloned().partition::<Vec<_>, _>(|p| {
+                is_session(p) && (has_public || p.independent_session_batch())
+            });
+            main = &combined;
         }
-        let plugin_cache = if batch_plugins.iter().any(is_session) {
-            SearchCache::Session
-        } else {
-            SearchCache::Shared
-        };
-        let (tg, plugin_progress) = tokio::try_join!(
-            self.subscribe(
-                "tg",
-                channels.iter().map(|name| (name.as_str(), "1", None)),
+        let mut remaining = self.config.budget.batch_bytes;
+        let (mut tg, mut subscriptions) = tokio::try_join!(
+            self.subscribe_tg(channels, &req, &admission, || {
+                let mut names = channels.to_vec();
+                names.sort_unstable();
+                names.dedup();
+                names
+                    .into_iter()
+                    .map(|channel| {
+                        Arc::new(Telegram {
+                            channel,
+                            max_bytes: self.config.tg_bytes,
+                        }) as Source
+                    })
+                    .collect()
+            }),
+            self.subscribe_plugins(
+                main,
                 &req,
-                (start, false),
-                SearchCache::Shared,
-                || {
-                    let mut names = channels.to_vec();
-                    names.sort_unstable();
-                    names.dedup();
-                    names
-                        .into_iter()
-                        .map(|channel| {
-                            Arc::new(Telegram {
-                                channel,
-                                max_bytes: self.config.tg_bytes,
-                            }) as Source
-                        })
-                        .collect()
+                &admission,
+                PluginGroup::Main {
+                    remaining: &mut remaining
                 }
-            ),
-            self.subscribe(
-                "plugin",
-                batch_plugins.iter().map(|plugin| {
-                    (plugin.name(), plugin.cache_version(), plugin.cache_scope())
-                }),
-                &req,
-                (start, wait_for_completion),
-                plugin_cache,
-                || batch_plugins.to_vec()
             )
         )?;
         let reuse_empty = tg
             .iter()
-            .chain(&plugin_progress)
+            .chain(&subscriptions)
             .any(Subscription::has_cached_records);
-        let wait = req.refresh || !self.config.plugin_backfill || !reuse_empty;
-        let supplements = async {
-            if independent.is_empty() {
-                return Ok(Vec::new());
+        let wait_for_extra = req.refresh || !self.config.plugin_backfill || !reuse_empty;
+        let mut extra = Vec::with_capacity(independent.len());
+        for plugin in &independent {
+            let subscription = self
+                .subscribe_plugins(
+                    std::slice::from_ref(plugin),
+                    &req,
+                    &admission,
+                    PluginGroup::Supplement { reuse_empty },
+                )
+                .await?;
+            for sub in subscription {
+                extra.push((plugin.name().to_owned(), sub));
             }
-            let mut subscriptions = Vec::with_capacity(independent.len());
-            for plugin in &independent {
-                let key = (plugin.name(), plugin.cache_version(), plugin.cache_scope());
-                if let Some(subscription) = self
-                    .subscribe(
-                        "plugin",
-                        std::iter::once(key),
-                        &req,
-                        (start, false),
-                        SearchCache::Supplement { reuse_empty },
-                        || vec![plugin.clone()],
-                    )
-                    .await?
-                {
-                    subscriptions.push((plugin.name().to_owned(), subscription));
-                }
-            }
-            Ok::<_, anyhow::Error>(
-                futures_util::future::join_all(subscriptions.into_iter().map(
-                    |(name, subscription)| async move { (name, subscription.read(wait).await) },
-                ))
-                .await,
-            )
-        };
-        let (supplements, tg, plugin_progress) = tokio::join!(
-            supplements,
-            Self::read_subscription(tg, true),
-            Self::read_subscription(plugin_progress, true),
+        }
+        // Only the running batches should retain the permits while we wait.
+        drop(admission);
+        // Read every latest snapshot together. An older flight or a non-blocking
+        // supplement may have published while we waited for another plugin.
+        let waiting = tg.iter_mut().chain(&mut subscriptions).chain(
+            extra
+                .iter_mut()
+                .filter(|_| wait_for_extra)
+                .map(|(_, sub)| sub),
         );
-        let supplements = supplements?;
+        join_all(waiting.map(Subscription::wait)).await;
+        let tg = tg.map(Subscription::progress);
+        let plugin_progress: Vec<_> = subscriptions
+            .into_iter()
+            .map(|sub| match sub {
+                Subscription::Ready(progress) => progress,
+                running => running.progress().within_budget(&mut remaining),
+            })
+            .collect();
+        let supplements: Vec<_> = extra
+            .into_iter()
+            .map(|(name, sub)| (name, sub.progress()))
+            .collect();
         let mut active = tg
             .iter()
             .chain(&plugin_progress)
@@ -544,206 +691,385 @@ impl Service {
         })
     }
 
-    async fn read_subscription(subscription: Option<Subscription>, wait: bool) -> Option<Progress> {
-        Some(subscription?.read(wait).await)
+    async fn memory_hit(
+        &self,
+        key: &str,
+        plugin: Option<&Source>,
+        req: &SearchRequest,
+    ) -> Option<Arc<Snapshot>> {
+        if req.refresh || self.config.cache.is_none() {
+            return None;
+        }
+        let session = plugin.and_then(|p| p.cache_scope().copied());
+        self.store.get_l1_for(key, session).await
     }
 
-    async fn subscribe<'a>(
-        self: &Arc<Self>,
-        kind: &str,
-        names: impl ExactSizeIterator<Item = (&'a str, &'a str, Option<&'a [u8; 16]>)>,
+    async fn reserve(&self, key: String, hit: Option<Arc<Snapshot>>) -> Result<Lookup> {
+        if let Some(snapshot) = hit {
+            let cached = Progress::cached(snapshot);
+            return Ok(Lookup::Subscribed(Subscription::Ready(cached)));
+        }
+        let active = self.active.get(&key).lock_owned().await;
+        ensure!(!self.cancel.token().is_cancelled(), "service stopping");
+        Ok(Lookup::Vacant(Vacant {
+            key,
+            active,
+            empty: None,
+        }))
+    }
+
+    async fn lookup(
+        &self,
+        lookup: Lookup,
+        plugin: Option<&Source>,
         req: &SearchRequest,
-        (start, wait_for_completion): (Instant, bool),
-        cache: SearchCache,
+        admission: &SearchAdmission,
+    ) -> Result<Lookup> {
+        let Lookup::Vacant(mut slot) = lookup else {
+            return Ok(lookup);
+        };
+        let session = plugin.and_then(|p| p.cache_scope().copied());
+        let blocked = || plugin.is_none() && self.tg_gate.closed();
+        let shared = slot
+            .active
+            .as_ref()
+            .filter(|flight| !req.refresh && !blocked() && flight.session == session);
+        // Double-check under the key lock. During a refresh ordinary readers
+        // can still use the previous result, including a disk-only snapshot.
+        if !req.refresh && self.config.cache.is_some() && shared.is_none_or(|flight| flight.refresh)
+        {
+            let cached = if session.is_some() {
+                self.store.get_l1_for(&slot.key, session).await
+            } else {
+                self.store.get(&slot.key).await?
+            };
+            if let Some(hit) = cached {
+                if plugin.is_none() || !hit.records.is_empty() {
+                    return Ok(Lookup::Subscribed(Subscription::Ready(Progress::cached(
+                        hit,
+                    ))));
+                }
+                slot.empty = Some(hit);
+            }
+        }
+        if let Some(flight) = shared {
+            return Ok(Lookup::Subscribed(Subscription::Running {
+                rx: flight.tx.subscribe(),
+                deadline: admission.deadline(&self.config, flight.batch_deadline),
+            }));
+        }
+        if blocked() {
+            return Ok(Lookup::Subscribed(Subscription::Ready(
+                Progress::unreachable(),
+            )));
+        }
+        Ok(Lookup::Vacant(slot))
+    }
+
+    async fn subscribe_tg(
+        self: &Arc<Self>,
+        channels: &[String],
+        req: &SearchRequest,
+        admission: &SearchAdmission,
         make_sources: impl FnOnce() -> Vec<Source>,
     ) -> Result<Option<Subscription>> {
-        if names.len() == 0 {
+        if channels.is_empty() {
             return Ok(None);
         }
-        let blocked = || kind == "tg" && self.tg_gate.closed();
-        let ready_progress = |progress| Ok(Some(Subscription::Ready(progress)));
-        if (req.refresh || self.config.cache.is_none()) && blocked() {
-            return ready_progress(Progress::unreachable());
-        }
-        let key = cache_key_with_scopes(kind, &req.kw, names, &req.ext)?;
-        let request_deadline = start + self.config.window;
-        let config = &self.config;
-        let backfill = if kind == "tg" {
-            config.tg_backfill
-        } else {
-            config.plugin_backfill
+        let key = tg_cache_key(&req.kw, channels)?;
+        let hit = self.memory_hit(&key, None, req).await;
+        let slot = self.reserve(key, hit).await?;
+        let vacant = match self.lookup(slot, None, req, admission).await? {
+            Lookup::Subscribed(sub) => return Ok(Some(sub)),
+            Lookup::Vacant(vacant) => vacant,
         };
-        // Older complete entries may contain an empty plugin batch.
-        let usable = |s: &Arc<Snapshot>| {
-            kind == "tg"
-                || matches!(cache, SearchCache::Supplement { reuse_empty: true })
-                || s.records.iter().any(|r| !r.links.is_empty())
-        };
-        // Hot readers need neither the flight registry nor its per-key lock.
-        if !req.refresh
-            && config.cache.is_some()
-            && let Some(hit) = self.store.get_l1(&key).await.filter(usable)
-        {
-            ensure!(!self.cancel.token().is_cancelled(), "service stopping");
-            return ready_progress(Progress::cached(hit));
-        }
-        let slot = self.active.get(&key);
-        let mut active = slot.lock().await;
+        let permit = self
+            .admit(admission, vacant.active.is_none() && !req.refresh)
+            .await;
         ensure!(!self.cancel.token().is_cancelled(), "service stopping");
-        let shared = active.as_ref().filter(|_| !req.refresh && !blocked());
-        // A finished batch is stable until expiry or explicit refresh, even if some
-        // sources failed. Only a running cold batch can still publish more rows.
-        if !req.refresh && shared.is_none_or(|flight| flight.refresh) {
-            let hit = if matches!(cache, SearchCache::Shared) {
-                self.store.get(&key).await?
-            } else {
-                self.store.get_l1(&key).await
-            };
-            if let Some(hit) = hit.filter(usable) {
-                return ready_progress(Progress::cached(hit));
+        let Some(permit) = permit else {
+            return Ok(Some(Subscription::overloaded()));
+        };
+        if self.tg_gate.closed() {
+            return Ok(Some(Subscription::Ready(Progress::unreachable())));
+        }
+        let mut subscriptions = self.start_batch(
+            req,
+            admission,
+            permit,
+            vec![(0, vacant)],
+            BatchSources::Telegram(make_sources()),
+        );
+        Ok(subscriptions.pop().map(|(_, sub)| sub))
+    }
+
+    async fn subscribe_plugins(
+        self: &Arc<Self>,
+        selected: &[Source],
+        req: &SearchRequest,
+        admission: &SearchAdmission,
+        mut group: PluginGroup<'_>,
+    ) -> Result<Vec<Subscription>> {
+        if selected.is_empty() {
+            return Ok(Vec::new());
+        }
+        let keys = PluginKeys::new(&req.kw, &req.ext);
+        let cached_sibling = matches!(group, PluginGroup::Supplement { reuse_empty: true });
+        let mut candidates = Vec::with_capacity(selected.len());
+        for (i, plugin) in selected.iter().enumerate() {
+            let key = keys.key(plugin.name());
+            let hit = self.memory_hit(&key, Some(plugin), req).await;
+            candidates.push((i, key, hit));
+        }
+        let reuse_memory_hits = cached_sibling
+            || candidates
+                .iter()
+                .any(|(_, _, hit)| hit.as_ref().is_some_and(|s| !s.records.is_empty()));
+        // A hot search, including empty contributors, avoids the flight registry.
+        if reuse_memory_hits && candidates.iter().all(|(_, _, hit)| hit.is_some()) {
+            return Ok(candidates
+                .into_iter()
+                .filter_map(|(_, _, hit)| hit)
+                .map(|snapshot| group.ready(Progress::cached(snapshot)))
+                .collect());
+        }
+
+        // Acquire locks in a consistent order across overlapping requests.
+        candidates.sort_unstable_by_key(|(i, _, _)| selected[*i].name());
+        let mut reserved = Vec::with_capacity(selected.len());
+        for (i, key, hit) in candidates {
+            let usable = hit.filter(|_| reuse_memory_hits);
+            reserved.push((i, self.reserve(key, usable).await?));
+        }
+
+        // Disk reads can proceed concurrently once the locks are ordered.
+        // Consume them in registry order to keep budget decisions deterministic.
+        reserved.sort_unstable_by_key(|(i, _)| *i);
+        let mut reads = stream::iter(reserved)
+            .map(|(i, slot)| async move {
+                (
+                    i,
+                    self.lookup(slot, Some(&selected[i]), req, admission).await,
+                )
+            })
+            .buffered(self.config.cache_shards.max(1));
+        let mut subscriptions = Vec::with_capacity(selected.len());
+        let mut vacant = Vec::new();
+        while let Some((i, result)) = reads.next().await {
+            match result? {
+                Lookup::Subscribed(Subscription::Ready(p)) => {
+                    subscriptions.push((i, group.ready(p)))
+                }
+                Lookup::Subscribed(sub) => subscriptions.push((i, sub)),
+                Lookup::Vacant(slot) => vacant.push((i, slot)),
             }
         }
-        let response_deadline = |batch_deadline: Instant| {
-            if wait_for_completion {
-                start + config.plugin_timeout
+        // A completed empty contribution is reusable alongside a positive hit.
+        // A standalone lookup or a fully empty query gets another attempt.
+        let reuse_empty = cached_sibling
+            || subscriptions
+                .iter()
+                .any(|(_, sub)| sub.has_cached_records());
+        if reuse_empty {
+            vacant.retain_mut(|(i, slot)| {
+                if let Some(hit) = slot.empty.take() {
+                    subscriptions.push((*i, Subscription::Ready(Progress::cached(hit))));
+                    return false;
+                }
+                true
+            });
+        }
+        if !vacant.is_empty() {
+            let may_wait = !req.refresh
+                && !cached_sibling
+                && vacant.iter().all(|(_, slot)| slot.active.is_none());
+            let permit = self.admit(admission, may_wait).await;
+            ensure!(!self.cancel.token().is_cancelled(), "service stopping");
+            if let Some(permit) = permit {
+                subscriptions.extend(self.start_batch(
+                    req,
+                    admission,
+                    permit,
+                    vacant,
+                    BatchSources::Plugins {
+                        selected,
+                        remember_empty: reuse_empty
+                            || matches!(group, PluginGroup::Supplement { .. }),
+                    },
+                ));
             } else {
-                batch_deadline.min(request_deadline)
+                subscriptions.extend(
+                    vacant
+                        .into_iter()
+                        .map(|(i, _)| (i, Subscription::overloaded())),
+                );
+            }
+        }
+        subscriptions.sort_unstable_by_key(|(i, _)| *i);
+        Ok(subscriptions.into_iter().map(|(_, sub)| sub).collect())
+    }
+
+    fn start_batch(
+        self: &Arc<Self>,
+        req: &SearchRequest,
+        admission: &SearchAdmission,
+        permit: Arc<SnapshotReservation>,
+        vacant: Vec<(usize, Vacant)>,
+        group: BatchSources<'_>,
+    ) -> Vec<(usize, Subscription)> {
+        let config = &self.config;
+        let start = admission.start;
+        let request_deadline = start + config.window;
+        let is_tg = matches!(group, BatchSources::Telegram(_));
+        let (mut sources, selected, remember_empty) = match group {
+            BatchSources::Telegram(sources) => (sources, &[][..], false),
+            BatchSources::Plugins {
+                selected,
+                remember_empty,
+            } => {
+                let sources = vacant.iter().map(|(i, _)| selected[*i].clone()).collect();
+                (sources, selected, remember_empty)
             }
         };
-        let (rx, deadline) = if let Some(flight) = shared {
-            (
-                flight.tx.subscribe(),
-                response_deadline(flight.batch_deadline),
-            )
-        } else {
-            if blocked() {
-                return ready_progress(Progress::unreachable());
-            }
-            // Hold the empty key slot while waiting so ordinary requests for
-            // the same key share one admission attempt.
-            let may_wait = active.is_none() && !req.refresh;
-            let permit = self.admit(request_deadline, may_wait).await;
-            ensure!(!self.cancel.token().is_cancelled(), "service stopping");
-            let Some(permit) = permit else {
-                return ready_progress(Progress {
-                    state: "overloaded",
-                    ..Progress::unreachable()
-                });
-            };
-            if blocked() {
-                return ready_progress(Progress::unreachable());
-            }
-            let mut sources = make_sources();
-            let (concurrency, batch, background) = if kind == "tg" {
-                let concurrency = config
-                    .concurrency
-                    .clamp(1, 512)
-                    .min(config.outbound.max(1))
-                    .min(sources.len().max(1));
-                let batch = if config.tg_batch.is_zero() {
-                    config.tg_timeout
-                } else {
-                    config.tg_batch
-                };
-                (concurrency, batch, config.tg_timeout.max(batch))
+        let (concurrency, batch, background) = if is_tg {
+            let concurrency = config
+                .concurrency
+                .max(1)
+                .min(self.http.limits().per_host())
+                .min(sources.len().max(1));
+            let batch = if config.tg_batch.is_zero() {
+                config.tg_timeout
             } else {
-                let timing = self
-                    .timing
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let concurrency = timing.adaptive.limit().min(sources.len().max(1));
-                let p90 = timing.plan(&mut sources, config.plugin_sjf);
-                (
-                    concurrency,
-                    batch_budget(
-                        sources.len(),
-                        concurrency,
-                        p90,
-                        config.plugin_batch,
-                        config.plugin_timeout,
-                    ),
-                    config.plugin_timeout,
-                )
+                config.tg_batch
             };
-            let batch_deadline = start + batch;
-            let snapshot = Arc::new(Snapshot {
-                generation: self.store.next_generation(),
-                ..Default::default()
-            });
+            (concurrency, batch, config.tg_timeout.max(batch))
+        } else {
+            let timing = self
+                .timing
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let concurrency = timing.adaptive.limit().min(sources.len().max(1));
+            let p90 = timing.plan(&mut sources, config.plugin_sjf);
+            (
+                concurrency,
+                batch_budget(
+                    sources.len(),
+                    concurrency,
+                    p90,
+                    config.plugin_batch,
+                    config.plugin_timeout,
+                ),
+                config.plugin_timeout,
+            )
+        };
+        let batch_deadline = start + batch;
+        let deadline = admission.deadline(config, batch_deadline);
+        let generation = self.store.next_generation();
+        let mut outputs = Vec::with_capacity(vacant.len());
+        let mut subscriptions = Vec::with_capacity(vacant.len());
+        for (i, mut slot) in vacant {
+            let plugin = selected.get(i).cloned();
             let (tx, rx) = watch::channel(Progress {
-                snapshot,
-                pending: sources.len(),
+                snapshot: Arc::new(Snapshot {
+                    generation,
+                    ..Default::default()
+                }),
+                pending: if is_tg { sources.len() } else { 1 },
                 state: "running",
             });
             let flight = Arc::new(Flight {
                 tx,
                 batch_deadline,
+                session: plugin.as_ref().and_then(|p| p.cache_scope().copied()),
                 refresh: req.refresh,
             });
-            *active = Some(flight.clone());
-            let (publisher, messages) = mpsc::channel(16);
-            let mut ext = req.ext.clone();
-            if kind == "plugin" && req.refresh {
-                ext.insert("refresh".into(), true.into());
-            }
-            let context = SearchContext {
-                batch_data: Arc::new(BatchData::for_sources(&sources)),
-                http: self.http.clone(),
-                ext: Arc::new(ext),
-                cancel: self.cancel.token().child_token(),
-                request_deadline,
-                batch_deadline,
-                publish_deadline: (start + publish_budget(config.window))
-                    .min(batch_deadline)
-                    .min(request_deadline),
-                background_deadline: start + background,
-                remaining_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(
-                    config.budget.batch_bytes,
-                )),
-                publisher,
-                source_name: Arc::from(""),
-                media_tags: None,
-            };
-            let batch = Batch {
-                slot: slot.clone(),
-                key,
-                is_tg: kind == "tg",
-                cache,
-                sources,
-                keyword: req.kw.trim().to_owned(),
-                concurrency,
-                backfill,
-                context,
-            };
-            let service = self.clone();
-            self.tasks.spawn(async move {
-                let _permit = permit;
-                service.run(batch, flight, messages).await;
+            *slot.active = Some(flight.clone());
+            outputs.push(Output {
+                key: slot.key,
+                slot: OwnedMutexGuard::mutex(&slot.active).clone(),
+                flight,
+                plugin,
             });
-            (rx, response_deadline(batch_deadline))
+            subscriptions.push((i, Subscription::Running { rx, deadline }));
+        }
+        let (publisher, messages) = mpsc::channel(16);
+        let mut ext = req.ext.clone();
+        if !is_tg && req.refresh {
+            ext.insert("refresh".into(), true.into());
+        }
+        let context = SearchContext {
+            batch_data: Arc::default(),
+            http: self.http.clone(),
+            ext: Arc::new(ext),
+            cancel: self.cancel.token().child_token(),
+            request_deadline,
+            batch_deadline,
+            publish_deadline: (start + publish_budget(config.window))
+                .min(batch_deadline)
+                .min(request_deadline),
+            background_deadline: start + background,
+            remaining_bytes: permit.remaining_bytes.clone(),
+            publisher,
+            source_name: Arc::from(""),
+            media_tags: None,
         };
-        Ok(Some(Subscription::Running { rx, deadline }))
+        let batch = Batch {
+            outputs,
+            is_tg,
+            remember_empty,
+            sources,
+            keyword: req.kw.trim().to_owned(),
+            concurrency,
+            backfill: if is_tg {
+                config.tg_backfill
+            } else {
+                config.plugin_backfill
+            },
+            context,
+        };
+        let service = self.clone();
+        self.tasks.spawn(async move {
+            let _permit = permit;
+            service.run(batch, messages).await;
+        });
+        subscriptions
     }
 
-    async fn admit(&self, deadline: Instant, may_wait: bool) -> Option<OwnedSemaphorePermit> {
+    async fn admit(
+        &self,
+        admission: &SearchAdmission,
+        may_wait: bool,
+    ) -> Option<Arc<SnapshotReservation>> {
+        // Serialize only the admission step within a request. Prefer separate
+        // budgets, but let a sibling use the same byte limit on a full pool.
+        let mut reserved = admission.reservation.lock().await;
+        let start = admission.start;
         let wait = self.config.search_admission_wait;
-        if !wait.is_zero() && deadline <= Instant::now() {
+        if !wait.is_zero() && start.elapsed() >= self.config.window {
             return None;
         }
-        if let Ok(permit) = self.owners.clone().try_acquire_owned() {
-            return Some(permit);
-        }
-        if !may_wait || wait.is_zero() {
-            return None;
-        }
-        let _slot = self.admission_waiters.try_acquire().ok()?;
-        let deadline = deadline.min(Instant::now() + wait);
-        tokio::select! {
-            biased;
-            _ = self.cancel.token().cancelled() => None,
-            _ = sleep_until(deadline) => None,
-            permit = self.owners.clone().acquire_owned() => permit.ok(),
-        }
+        let permit = if let Ok(permit) = self.owners.clone().try_acquire_owned() {
+            permit
+        } else {
+            // Time spent behind another caller holding the same key counts too.
+            let deadline = start + wait.min(self.config.window);
+            if reserved.is_some() || !may_wait || deadline <= Instant::now() {
+                return reserved.clone();
+            }
+            let _slot = self.admission_waiters.try_acquire().ok()?;
+            tokio::select! {
+                biased;
+                _ = self.cancel.token().cancelled() => return None,
+                _ = sleep_until(deadline) => return None,
+                permit = self.owners.clone().acquire_owned() => permit.ok()?,
+            }
+        };
+        let grant = Arc::new(SnapshotReservation {
+            _slot: permit,
+            remaining_bytes: Arc::new(AtomicUsize::new(self.config.budget.batch_bytes)),
+        });
+        *reserved = Some(grant.clone());
+        Some(grant)
     }
 
     fn observe_batch(
@@ -753,148 +1079,226 @@ impl Service {
         outcomes: &HashMap<Arc<str>, Outcome>,
         started: &std::collections::HashSet<&str>,
         waiting: usize,
-    ) -> Vec<String> {
-        let mut missing = Vec::new();
-        {
-            let mut registry = self
-                .liveness
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut timing = self
-                .timing
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let measure = !batch.is_tg && matches!(state, "succeeded" | "timed_out");
-            let mut samples = timing.adaptive.samples_for(batch.sources.len());
-            for source in &batch.sources {
-                let name = source.name();
-                let outcome = outcomes.get(name);
-                if let Some(outcome) = outcome
-                    && outcome.finished.is_some()
-                {
-                    let error = outcome.error.as_ref().map(ToString::to_string);
-                    registry.record(name, batch.is_tg, outcome.yielded, error.as_deref());
-                } else if state == "timed_out" && started.contains(name) {
-                    registry.record(name, batch.is_tg, 0, Some("source timed out"));
-                }
-                if !outcome.is_some_and(Outcome::succeeded) {
-                    missing.push(name.to_owned());
-                }
-                if measure {
-                    let elapsed = outcome
-                        .filter(|o| o.succeeded())
-                        .and_then(|o| o.finished)
-                        .map(|(elapsed, _)| elapsed);
-                    let missed = outcome
-                        .and_then(|o| o.finished)
-                        .is_none_or(|(_, end)| end > batch.context.batch_deadline);
-                    timing.observe(name, elapsed, missed);
-                    if let Some(samples) = &mut samples
-                        && let Some(elapsed) = elapsed.filter(|d| !d.is_zero())
-                    {
-                        samples.push(elapsed);
-                    }
-                }
+    ) {
+        let mut registry = self
+            .liveness
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut timing = self
+            .timing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let measure = !batch.is_tg && matches!(state, "succeeded" | "timed_out");
+        let mut samples = timing.adaptive.samples_for(batch.sources.len());
+        for source in &batch.sources {
+            let name = source.name();
+            let outcome = outcomes.get(name);
+            if let Some(outcome) = outcome
+                && outcome.finished.is_some()
+            {
+                let error = outcome.error.as_ref().map(ToString::to_string);
+                registry.record(name, batch.is_tg, outcome.yielded, error.as_deref());
+            } else if state == "timed_out" && started.contains(name) {
+                registry.record(name, batch.is_tg, 0, Some("source timed out"));
             }
             if measure {
-                timing.adaptive.observe(
-                    samples,
-                    batch.sources.len(),
-                    waiting,
-                    state == "timed_out",
-                    waiting > 0 && started.len() < batch.concurrency,
-                );
+                let elapsed = outcome
+                    .filter(|o| o.succeeded())
+                    .and_then(|o| o.finished)
+                    .map(|(elapsed, _)| elapsed);
+                let missed = outcome
+                    .and_then(|o| o.finished)
+                    .is_none_or(|(_, end)| end > batch.context.batch_deadline);
+                timing.observe(name, elapsed, missed);
+                if let Some(samples) = &mut samples
+                    && let Some(elapsed) = elapsed.filter(|d| !d.is_zero())
+                {
+                    samples.push(elapsed);
+                }
             }
         }
-        missing
+        if measure {
+            timing.adaptive.observe(
+                samples,
+                batch.sources.len(),
+                waiting,
+                state == "timed_out",
+                waiting > 0 && started.len() < batch.concurrency,
+            );
+        }
     }
 
-    // A refresh may reuse only rows from the same scoped snapshot. Its original
-    // expiry still applies, even if other sources returned fresh records.
-    async fn restore_session_rows(
+    async fn save(&self, output: &Output, snapshot: Arc<Snapshot>) {
+        if let Some(session) = output.flight.session {
+            self.store
+                .put_session(output.key.clone(), session, snapshot)
+                .await;
+            return;
+        }
+        match self.store.put(output.key.clone(), snapshot).await {
+            Ok(Write::Queued(ack)) => {
+                self.tasks.spawn(async move {
+                    let status = ack.await;
+                    tracing::debug!(?status, "L2 write");
+                });
+            }
+            Ok(Write::L1Only) => tracing::warn!("cache queue full"),
+            Err(error) => tracing::warn!(%error, "cache write failed"),
+            _ => (),
+        }
+    }
+
+    fn completion(
         &self,
         batch: &Batch,
-        progress: &mut Progress,
+        output: &Output,
+        mut state: &'static str,
         outcomes: &HashMap<Arc<str>, Outcome>,
-        missing: &mut Vec<String>,
-    ) -> Option<u64> {
-        if !matches!(batch.cache, SearchCache::Session)
-            || !matches!(
-                progress.state,
-                "failed" | "timed_out" | "partial" | "succeeded"
-            )
-        {
-            return None;
-        }
-        let candidates: Vec<_> = batch
-            .sources
-            .iter()
-            .filter(|plugin| {
-                plugin.retain_on_empty_refresh()
-                    && plugin.cache_scope().is_some()
-                    && !outcomes.get(plugin.name()).is_some_and(|o| o.yielded > 0)
-            })
-            .collect();
-        if candidates.is_empty() {
-            return None;
-        }
-        let previous = self.store.get_l1(&batch.key).await?;
-        let mut remaining = batch
-            .context
-            .remaining_bytes
-            .load(std::sync::atomic::Ordering::Relaxed);
-        let mut restored = false;
-        for plugin in candidates.into_iter().filter(|p| p.session_valid()) {
-            let name = plugin.name();
-            let rows = previous.records.iter().filter(|row| {
-                row.channel.is_empty()
-                    && row
-                        .unique_id
-                        .split_once('-')
-                        .is_some_and(|(id, _)| id == name)
-            });
-            let bytes = rows.clone().map(|row| row.payload_bytes()).sum::<usize>();
-            if bytes == 0 || bytes > remaining {
-                continue;
-            }
-            remaining -= bytes;
-            Arc::make_mut(&mut progress.snapshot)
-                .records
-                .extend(rows.cloned());
-            if !missing.iter().any(|id| id == name) {
-                missing.push(name.to_owned());
-            }
-            restored = true;
-        }
-        if !restored {
-            return None;
-        }
-        Arc::make_mut(&mut progress.snapshot).revision += 1;
-        progress.state = if batch.sources.len() == 1 {
-            "cached"
+        publications: &[Publication],
+    ) -> Completion {
+        let sources = if let Some(plugin) = &output.plugin {
+            std::slice::from_ref(plugin)
         } else {
-            "partial"
+            batch.sources.as_slice()
         };
-        Some(previous.expires_at)
+        let mut missing = Vec::new();
+        let mut usable = false;
+        for source in sources {
+            let outcome = outcomes.get(source.name());
+            if !outcome.is_some_and(Outcome::succeeded) {
+                missing.push(source.name().to_owned());
+            }
+            usable |= outcome.is_some_and(Outcome::usable);
+        }
+        if !missing.is_empty() && matches!(state, "succeeded" | "timed_out") {
+            if usable {
+                state = "partial";
+            } else if state == "succeeded" {
+                state = "failed";
+            }
+        }
+        let mut progress = output.flight.tx.borrow().clone();
+        progress.pending = 0;
+        progress.state = state;
+        let cacheable = self.config.cache.is_some()
+            && (matches!(state, "succeeded" | "partial")
+                || (!batch.is_tg && matches!(state, "failed" | "timed_out")));
+        let restore_on_empty = output.flight.refresh
+            && output.plugin.as_ref().is_some_and(|p| {
+                p.retain_on_empty_refresh() && outcomes.get(p.name()).is_none_or(|o| o.yielded == 0)
+            });
+
+        // Reject whole failed pages before an unverified duplicate can displace
+        // another source's record. Independently verified details remain usable.
+        let records = &progress.snapshot.records;
+        if cacheable || (!batch.is_tg && !usable && !records.is_empty()) {
+            let winners = if batch.is_tg && !missing.is_empty() {
+                let verified = publications
+                    .iter()
+                    .filter(|(name, _)| outcomes.get(name).is_some_and(Outcome::verified))
+                    .flat_map(|(_, range)| &records[range.clone()]);
+                unique_records(verified)
+            } else if usable {
+                unique_records(records.iter())
+            } else {
+                Vec::new()
+            };
+            progress.snapshot = Arc::new(Snapshot {
+                generation: progress.snapshot.generation,
+                revision: progress.snapshot.revision + u64::from(cacheable),
+                expires_at: Store::expiry(self.config.ttl),
+                missing,
+                records: winners.into_iter().cloned().collect(),
+            });
+        }
+        Completion {
+            progress,
+            cacheable,
+            restore_on_empty,
+        }
+    }
+
+    async fn finish_output(&self, output: &Output, completion: Completion, remember_empty: bool) {
+        let Completion {
+            mut progress,
+            cacheable,
+            restore_on_empty,
+        } = completion;
+        let flight = &output.flight;
+        let mut active = output.slot.lock().await;
+        let current = active
+            .as_ref()
+            .is_some_and(|owner| Arc::ptr_eq(owner, flight));
+        if current && cacheable && output.plugin.as_ref().is_none_or(|p| p.session_valid()) {
+            let empty = output.plugin.is_some() && progress.snapshot.records.is_empty();
+            let mut save = !empty || remember_empty;
+            // Preserve a valid previous snapshot across an empty refresh. Only
+            // an opted-in account can also return it, with its original expiry.
+            if empty && flight.refresh && (save || restore_on_empty) {
+                if let Some(session) = flight.session {
+                    if let Some(previous) = self.store.get_l1_for(&output.key, Some(session)).await
+                    {
+                        save = false;
+                        if restore_on_empty && !previous.records.is_empty() {
+                            progress = Progress::cached(previous);
+                        }
+                    }
+                } else {
+                    save = matches!(self.store.get(&output.key).await, Ok(None));
+                }
+            }
+            if save {
+                self.save(output, progress.snapshot.clone()).await;
+            }
+        }
+        if current {
+            *active = None;
+        }
+        // An empty source may have notified its readers before its siblings finished.
+        if flight.tx.borrow().state == "running" {
+            flight.tx.send_replace(progress);
+        }
+    }
+
+    async fn acquire_source(
+        &self,
+        is_tg: bool,
+    ) -> Result<(OwnedSemaphorePermit, Option<OwnedSemaphorePermit>)> {
+        // All TG batches target t.me. Queue here before taking a permit
+        // shared with plugins talking to other hosts.
+        let tg = if is_tg {
+            Some(self.tg_slots.clone().acquire_owned().await?)
+        } else {
+            None
+        };
+        Ok((self.logical.clone().acquire_owned().await?, tg))
     }
 
     async fn run(
         &self,
         batch: Batch,
-        flight: Arc<Flight>,
         mut messages: mpsc::Receiver<(Arc<str>, Vec<pansou_core::Record>)>,
     ) {
         let ctx = &batch.context;
         let keyword: Arc<str> = batch.keyword.as_str().into();
         let mut waiting = batch.sources.iter();
         let mut tasks = JoinSet::new();
+        let mut writes = FuturesUnordered::new();
+        let mut empty = Vec::new();
         let mut running = HashMap::new();
         let mut outcomes = HashMap::<Arc<str>, Outcome>::new();
-        let mut permit = Box::pin(self.logical.clone().acquire_owned());
+        for (index, output) in batch.outputs.iter().enumerate() {
+            if let Some(plugin) = &output.plugin {
+                outcomes.entry(plugin.name().into()).or_default().output = index;
+            }
+        }
+        let unsubscribed = batch.unsubscribed();
+        tokio::pin!(unsubscribed);
+        let mut permit = Box::pin(self.acquire_source(batch.is_tg));
         // Track a range per publication. Failed pages must be excluded before
         // deduplication so a richer, unverified row cannot displace a valid one.
         let mut publications = Vec::new();
-        let mut state = loop {
+        let state = loop {
             // The last task may finish before the receiver consumes its publication.
             if waiting.len() == 0 && tasks.is_empty() && messages.is_empty() {
                 break "succeeded";
@@ -902,24 +1306,11 @@ impl Service {
             tokio::select! {
                 biased;
                 _ = ctx.cancel.cancelled() => break "cancelled",
-                _ = flight.tx.closed(), if !batch.backfill => break "cancelled",
+                _ = &mut unsubscribed, if !batch.backfill => break "cancelled",
                 _ = sleep_until(ctx.background_deadline) => break "timed_out",
-                Some((name, rows)) = messages.recv() => {
-                    let count = if batch.is_tg {
-                        rows.len()
-                    } else {
-                        rows.iter().map(|row| row.links.len()).sum()
-                    };
-                    outcomes.entry(name.clone()).or_default().yielded += count;
-                    flight.update_running(|progress| {
-                        let snapshot = Arc::make_mut(&mut progress.snapshot);
-                        let start = snapshot.records.len();
-                        snapshot.records.extend(rows);
-                        if self.config.cache.is_some() && snapshot.records.len() > start {
-                            publications.push((name, start..snapshot.records.len()));
-                        }
-                        snapshot.revision += 1;
-                    });
+                Some(()) = writes.next(), if !writes.is_empty() => {}
+                Some(message) = messages.recv() => {
+                    batch.publish(message, &mut outcomes, &mut publications);
                 }
                 Some(done) = tasks.join_next(), if !tasks.is_empty() => {
                     let (id, error, elapsed, end) = match done {
@@ -933,18 +1324,42 @@ impl Service {
                     if matches!(error, Some(pansou_plugins::PluginError::Protected)) {
                         tracing::warn!(source = %name, "upstream requires browser verification");
                     }
+                    // A task can finish between polling the channel and joining it.
+                    // Consume its final publications before sealing this plugin.
+                    for _ in 0..messages.len() {
+                        if let Ok(message) = messages.try_recv() {
+                            batch.publish(message, &mut outcomes, &mut publications);
+                        }
+                    }
                     let outcome = outcomes.entry(name).or_default();
                     outcome.finished = Some((elapsed,end));
                     outcome.error = error;
                     if matches!(outcome.error, Some(pansou_plugins::PluginError::Budget)) {
                         break "budget_exhausted";
                     }
-                    flight.update_running(|p| p.pending = waiting.len() + tasks.len());
+                    let output = &batch.outputs[outcome.output];
+                    let pending = waiting.len() + tasks.len();
+                    if batch.is_tg {
+                        output.flight.update_running(|p| p.pending = pending);
+                    } else if pending > 0 {
+                        let done = self.completion(&batch, output, "succeeded", &outcomes, &publications);
+                        if done.cacheable && done.progress.snapshot.records.is_empty()
+                            && !batch.remember_empty && !done.restore_on_empty
+                        {
+                            // Report completion, but keep this flight available for polls.
+                            // Only persist a marker if the batch finds a usable result.
+                            output.flight.tx.send_replace(done.progress.clone());
+                            empty.push((output, done));
+                        } else {
+                            // Encoding and storage must not block other upstream work.
+                            writes.push(self.finish_output(output, done, batch.remember_empty));
+                        }
+                    }
                 }
                 // Keep one FIFO waiter per batch. Retain its queue position when
                 // a publication arrives while another owner holds the permit.
                 Ok(grant) = &mut permit, if waiting.len() > 0 && tasks.len() < batch.concurrency => {
-                    permit.set(self.logical.clone().acquire_owned());
+                    permit.set(self.acquire_source(batch.is_tg));
                     let Some(source) = waiting.next().cloned() else { continue };
                     let mut context = ctx.clone();
                     let name: Arc<str> = source.name().into();
@@ -980,81 +1395,19 @@ impl Service {
             self.tg_gate.observe_search(at, outcome);
         }
         let started = running.values().map(AsRef::as_ref).collect();
-        let mut missing = self.observe_batch(&batch, state, &outcomes, &started, waiting.len());
-        let mut progress = flight.tx.borrow().clone();
-        let usable = outcomes.values().any(|o| o.verified() && o.yielded > 0);
-        if !missing.is_empty() && matches!(state, "succeeded" | "timed_out") {
-            if usable {
-                state = "partial";
-            } else if state == "succeeded" {
-                state = "failed";
+        self.observe_batch(&batch, state, &outcomes, &started, waiting.len());
+        let remember_empty = batch.remember_empty || outcomes.values().any(Outcome::usable);
+        for (output, done) in empty {
+            writes.push(self.finish_output(output, done, remember_empty));
+        }
+        while writes.next().await.is_some() {}
+        for output in &batch.outputs {
+            if output.flight.tx.borrow().state == "running" {
+                let done = self.completion(&batch, output, state, &outcomes, &publications);
+                writes.push(self.finish_output(output, done, remember_empty));
             }
         }
-        progress.pending = 0;
-        progress.state = state;
-        let cacheable = matches!(state, "succeeded" | "partial") && (usable || batch.is_tg);
-        let mut active = batch.slot.lock().await;
-        if active
-            .as_ref()
-            .is_some_and(|current| Arc::ptr_eq(current, &flight))
-        {
-            // Remember completion even if the supplemental source timed out or
-            // returned nothing. Preserve a usable snapshot across a failed refresh.
-            let remember_empty = !usable
-                && matches!(batch.cache, SearchCache::Supplement { .. })
-                && matches!(state, "succeeded" | "failed" | "timed_out")
-                && self.store.get_l1(&batch.key).await.is_none();
-            let fresh_len = progress.snapshot.records.len();
-            let mut expires_at = Store::expiry(self.config.ttl);
-            if flight.refresh
-                && self.config.cache.is_some()
-                && let Some(expiry) = self
-                    .restore_session_rows(&batch, &mut progress, &outcomes, &mut missing)
-                    .await
-            {
-                expires_at = expires_at.min(expiry);
-            }
-            if self.config.cache.is_some() && (cacheable || remember_empty) {
-                let mut snapshot = Snapshot {
-                    generation: progress.snapshot.generation,
-                    revision: progress.snapshot.revision + 1,
-                    expires_at,
-                    missing,
-                    records: Vec::new(),
-                };
-                let records = &progress.snapshot.records;
-                let winners = if snapshot.missing.is_empty() {
-                    unique_records(records.iter())
-                } else {
-                    let verified = publications
-                        .into_iter()
-                        .filter(|(name, _)| outcomes.get(name).is_some_and(Outcome::verified))
-                        .flat_map(|(_, range)| &records[range]);
-                    // Restored rows were verified when the previous snapshot was saved.
-                    unique_records(verified.chain(&records[fresh_len..]))
-                };
-                snapshot.records = winners.into_iter().cloned().collect();
-                let cached = Arc::new(snapshot);
-                progress.snapshot = cached.clone();
-                if !matches!(batch.cache, SearchCache::Shared) {
-                    self.store.put_l1(batch.key, cached).await;
-                } else {
-                    match self.store.put(batch.key, cached).await {
-                        Ok(Write::Queued(ack)) => {
-                            self.tasks.spawn(async move {
-                                let status = ack.await;
-                                tracing::debug!(?status, "L2 write");
-                            });
-                        }
-                        Ok(Write::L1Only) => tracing::warn!("cache queue full"),
-                        Err(error) => tracing::warn!(%error,"cache write failed"),
-                        _ => (),
-                    }
-                }
-            }
-            *active = None;
-        }
-        flight.tx.send_replace(progress);
+        while writes.next().await.is_some() {}
     }
 
     pub async fn shutdown(self: Arc<Self>) -> Result<()> {
